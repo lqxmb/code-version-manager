@@ -4885,10 +4885,15 @@ class GitRepository:
             raise GitError(f"版本 {version} 不存在。")
         return self._version_message_unchecked(version)
 
-    def _version_message_unchecked(self, version: str) -> str:
-        message = self.run(
-            ["for-each-ref", "--format=%(contents)", f"refs/tags/{version}"]
-        ).strip()
+    def _version_message_unchecked(self, version: str, *, oid: Optional[str] = None) -> str:
+        if oid is not None:
+            # Both annotated tags and lightweight-tag commits store the message
+            # after the object's headers; the OID keeps concurrent edits out.
+            message = self.run(["cat-file", "-p", oid]).partition("\n\n")[2].strip()
+        else:
+            message = self.run(
+                ["for-each-ref", "--format=%(contents)", f"refs/tags/{version}"]
+            ).strip()
         return "\n".join(normalize_changes(message))
 
     def _tags_by_commit(self) -> Dict[str, List[str]]:
@@ -4989,7 +4994,9 @@ class GitRepository:
             ).strip()
             message = self._version_message_unchecked(tag)
             sections.append((tag, version_date, normalize_changes(message)))
+        return self._format_changelog(sections)
 
+    def _format_changelog(self, sections: Sequence[Tuple[str, str, Sequence[str]]]) -> str:
         workspace_name = self.path.name
         title = f"Changelog for {workspace_name}"
         marker = "^" * max(39, len(title))
@@ -5008,6 +5015,34 @@ class GitRepository:
         if not sections:
             lines.extend(["尚无版本", "--------", ""])
         return "\n".join(lines)
+
+    def _version_export_contents(self, version: str, refs: Dict[str, str]) -> Dict[str, str]:
+        """Build archive metadata from a tag snapshot, independently of HEAD."""
+        if self.run(["rev-parse", "--is-shallow-repository"]).strip() == "true":
+            raise GitError("当前为浅克隆，无法生成完整版本历史；请先获取完整历史再下载版本。")
+        owner, _number = parse_version_tag(version)
+        selected_key = version_sort_key(version)
+        selected_oid = refs[f"refs/tags/{version}"]
+        selected_commit = self.run(["rev-parse", "--verify", f"{selected_oid}^{{commit}}"]).strip()
+        sections = []
+        for ref in sorted(refs, key=version_sort_key, reverse=True):
+            parsed = parse_version_tag(ref)
+            if not parsed or parsed[0] not in (None, owner):
+                continue
+            tag = canonical_version(ref)
+            if version_sort_key(tag) > selected_key:
+                continue
+            oid = refs[ref]
+            commit = self.run(["rev-parse", "--verify", f"{oid}^{{commit}}"]).strip()
+            if not self._contains_commit(commit, selected_commit):
+                continue
+            version_date = self.run(["show", "-s", "--date=short", "--format=%ad", commit]).strip()
+            message = self._version_message_unchecked(tag, oid=oid)
+            sections.append((tag, version_date, normalize_changes(message)))
+        return {
+            WORKSPACE_VERSION: workspace_version_value(version) + "\n",
+            WORKSPACE_CHANGELOG: self._format_changelog(sections),
+        }
 
     def _write_changelog(self, pending) -> Path:
         changelog_path = self.metadata_path / MANAGER_CHANGELOG
@@ -5642,12 +5677,22 @@ class GitRepository:
         temporary = Path(name)
         try:
             with os.fdopen(descriptor, "w+b") as output:
+                generated = {}
+                archive_reference = reference
+                version = canonical_version(reference)
+                if parse_version_tag(version):
+                    refs = self._local_refs()
+                    tag_ref = f"refs/tags/{version}"
+                    if tag_ref in refs:
+                        archive_reference = refs[tag_ref]
+                        generated = self._version_export_contents(version, refs)
+                        reference = version
                 paths = self.manifest(reference)
                 with zipfile.ZipFile(output, "w") as bundle:
                     if paths != []:
                         with tempfile.TemporaryDirectory(prefix="code-version-manager-export-") as workspace:
                             original = Path(workspace) / "archive.zip"
-                            args = ["--literal-pathspecs", "archive", "--format=zip", f"--output={original}", reference]
+                            args = ["--literal-pathspecs", "archive", "--format=zip", f"--output={original}", archive_reference]
                             if paths:
                                 args.extend(["--", *paths])
                             self.run(args)
@@ -5659,13 +5704,18 @@ class GitRepository:
                                     kind = stat.S_IFMT(member.external_attr >> 16)
                                     if kind not in (0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK):
                                         raise GitError("版本包包含特殊成员。")
-                                    if relative in WORKSPACE_GENERATED_FILES:
+                                    if (relative in WORKSPACE_GENERATED_FILES or
+                                            generated and relative.split("/", 1)[0] in WORKSPACE_GENERATED_FILES):
                                         continue
                                     if relative in seen:
                                         raise GitError("版本包包含重复路径。")
                                     seen.add(relative)
                                     with source.open(member) as incoming, bundle.open(member, "w") as outgoing:
                                         shutil.copyfileobj(incoming, outgoing)
+                    for filename, content in generated.items():
+                        member = zipfile.ZipInfo(filename)
+                        member.external_attr = (stat.S_IFREG | 0o644) << 16
+                        bundle.writestr(member, content.encode("utf-8"))
                 output.flush()
                 os.fsync(output.fileno())
             if before != self._export_target_state(destination):
@@ -6615,6 +6665,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         self.updating_history_selection = False
         self.operation_logs: Dict[Path, List[OperationLogEntry]] = {}
         self.log_window: Optional[Gtk.Window] = None
+        self.changelog_download_button: Optional[Gtk.Button] = None
         self.info_mode = ""
         self.busy = False
         self.background_timer: Optional[int] = None
@@ -7070,9 +7121,6 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         self.changelog_button = self._command_button(
             "查看 CHANGELOG", "document-properties-symbolic", self.on_view_changelog
         )
-        self.download_changelog_button = self._command_button(
-            "下载 CHANGELOG", "document-save-symbolic", self.on_download_changelog
-        )
         self.main_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.main_actions.get_style_context().add_class("command-bar")
         self.main_actions.pack_start(self.save_button, False, False, 0)
@@ -7138,8 +7186,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             "本分支相关版本包含当前分支版本和继承的正式版本；全部分支版本包含仓库内所有分支版本。"
         )
         for widget in (self.history_scope_combo, self.compare_button, self.delete_button,
-                       self.export_button, self.edit_message_button, self.changelog_button,
-                       self.download_changelog_button):
+                       self.export_button, self.edit_message_button, self.changelog_button):
             toolbar.pack_start(widget, False, False, 0)
         self.history_action_scroll = Gtk.ScrolledWindow()
         self.history_action_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
@@ -7796,7 +7843,6 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             self.edit_message_button.set_sensitive(False)
             self.delete_button.set_sensitive(False)
             self.changelog_button.set_sensitive(False)
-            self.download_changelog_button.set_sensitive(False)
             self.repo_label.set_text(f"{self.workspace_path}  ·  未启用版本管理")
             self.repo_label.set_tooltip_text(str(self.workspace_path))
             self.storage_label.set_text("版本存储 0 B")
@@ -7850,7 +7896,6 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             self._set_operation_status(status, record=False)
             self._update_history_actions()
             self.changelog_button.set_sensitive(True)
-            self.download_changelog_button.set_sensitive(True)
             if not update_remote:
                 return
             if check_remote:
@@ -9771,30 +9816,43 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         return False
 
     def on_view_changelog(self, _button) -> None:
-        if not self.repository:
+        if not self.repository or self.busy:
             return
-        dialog = Gtk.Dialog(title="版本管理 CHANGELOG", transient_for=self, modal=True)
+        content = self.repository.changelog_text()
+        dialog = Gtk.Dialog(title="版本管理 CHANGELOG", transient_for=self, modal=True,
+                            destroy_with_parent=True, use_header_bar=False)
+        download = self._command_button("下载 CHANGELOG", "document-save-symbolic", self.on_download_changelog)
+        self.changelog_download_button = download
+
+        def clear_download_button(_dialog) -> None:
+            if self.changelog_download_button is download:
+                self.changelog_download_button = None
+
+        dialog.connect("destroy", clear_download_button)
+        dialog.get_action_area().pack_start(download, False, False, 0)
         dialog.add_button("关闭", Gtk.ResponseType.CLOSE)
         dialog.set_default_size(760, 560)
         self._add_maximize_button(dialog)
         text = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        text.get_buffer().set_text(self.repository.changelog_text())
+        text.get_buffer().set_text(content)
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scroll.add(text)
         dialog.get_content_area().pack_start(scroll, True, True, 0)
         dialog.show_all()
-        dialog.run()
-        dialog.destroy()
+        try:
+            dialog.run()
+        finally:
+            dialog.destroy()
 
     def on_download_changelog(self, _button) -> None:
-        if not self.repository:
+        if not self.repository or self.busy:
             return
         repository = self.repository
         all_versions = self.history_scope_combo.get_active_id() == "all"
         dialog = Gtk.FileChooserDialog(
             title="下载 CHANGELOG",
-            parent=self,
+            parent=_button.get_toplevel() if _button is not None else self,
             action=Gtk.FileChooserAction.SAVE,
         )
         dialog.add_buttons("取消", Gtk.ResponseType.CANCEL, "下载", Gtk.ResponseType.OK)
@@ -9806,7 +9864,9 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             filename = dialog.get_filename() if response == Gtk.ResponseType.OK else None
         finally:
             dialog.destroy()
-        if filename:
+        if filename and repository is self.repository and not self.busy:
+            if _button is not None and _button is not self.changelog_download_button:
+                return
             destination = Path(filename)
             self.run_background(
                 "正在下载 CHANGELOG...",
@@ -9922,6 +9982,8 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         self.workspace_bar.set_sensitive(False)
         self.main_actions.set_sensitive(False)
         self.toolbar.set_sensitive(False)
+        if self.changelog_download_button is not None:
+            self.changelog_download_button.set_sensitive(False)
         self.branch_bar.set_sensitive(False)
         self.merge_bar.set_sensitive(False)
         self.notebook.set_sensitive(False)
@@ -10046,6 +10108,8 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         self.workspace_bar.set_sensitive(True)
         self.main_actions.set_sensitive(True)
         self.toolbar.set_sensitive(True)
+        if self.changelog_download_button is not None:
+            self.changelog_download_button.set_sensitive(True)
         self.branch_bar.set_sensitive(True)
         self.merge_bar.set_sensitive(True)
         self.notebook.set_sensitive(True)

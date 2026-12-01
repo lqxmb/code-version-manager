@@ -236,8 +236,9 @@ class WindowLayoutTest(unittest.TestCase):
         self.drain_events()
         self.assertTrue(window.help_button.get_visible())
         self.assertEqual([window.history_scope_combo, window.compare_button, window.delete_button,
-                          window.export_button, window.edit_message_button, window.changelog_button,
-                          window.download_changelog_button], window.toolbar.get_children())
+                          window.export_button, window.edit_message_button, window.changelog_button],
+                         window.toolbar.get_children())
+        self.assertIsNone(window.changelog_download_button)
         self.assertIs(window.save_button, window.main_actions.get_children()[0])
         self.assertIs(window.branch_combo.get_parent(), window.branch_bar)
         self.assertIs(window.sync_local_button.get_parent(), window.main_actions)
@@ -245,6 +246,129 @@ class WindowLayoutTest(unittest.TestCase):
         self.assertEqual((MODULE.Gtk.PolicyType.AUTOMATIC, MODULE.Gtk.PolicyType.NEVER),
                          window.history_action_scroll.get_policy())
         self.assertTrue(window.advanced_button.get_popup().get_children())
+
+    def test_changelog_viewer_places_download_left_of_close_without_a_close_response(self):
+        self.window.repository.changelog_text.return_value = "version history\n"
+        settings = MODULE.Gtk.Settings.get_default()
+        previous = settings.get_property("gtk-dialogs-use-header")
+        settings.set_property("gtk-dialogs-use-header", True)
+        self.addCleanup(settings.set_property, "gtk-dialogs-use-header", previous)
+
+        def run(dialog):
+            self.drain_events()
+            self.assertFalse(dialog.get_property("use-header-bar"))
+            download, close = dialog.get_action_area().get_children()
+            self.assertEqual(["下载 CHANGELOG", "关闭"], [download.get_label(), close.get_label()])
+            self.assertLess(download.get_allocation().x, close.get_allocation().x)
+            self.assertIs(download, self.window.changelog_download_button)
+            self.assertEqual(MODULE.Gtk.ResponseType.NONE, dialog.get_response_for_widget(download))
+            self.assertEqual(MODULE.Gtk.ResponseType.CLOSE, dialog.get_response_for_widget(close))
+            responses = []
+            dialog.connect("response", lambda _dialog, response: responses.append(response))
+            download.clicked()
+            on_download.assert_called_once_with(download)
+            self.assertEqual([], responses)
+            self.assertTrue(dialog.get_visible())
+            view = dialog.get_content_area().get_children()[0].get_child()
+            buffer = view.get_buffer()
+            self.assertEqual("version history\n", buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True))
+            close.clicked()
+            self.assertEqual([MODULE.Gtk.ResponseType.CLOSE], responses)
+            return MODULE.Gtk.ResponseType.CLOSE
+
+        with mock.patch.object(self.window, "on_download_changelog") as on_download, \
+                mock.patch.object(MODULE.Gtk.Dialog, "run", new=run):
+            self.window.on_view_changelog(self.window.changelog_button)
+        self.assertIsNone(self.window.changelog_download_button)
+
+    def test_cancel_changelog_download_keeps_viewer_open_and_uses_it_as_parent(self):
+        self.window.repository.path = self.path
+        self.window.repository.changelog_text.return_value = "version history"
+        chooser = mock.Mock()
+        chooser.run.return_value = MODULE.Gtk.ResponseType.CANCEL
+
+        def run(dialog):
+            self.window.changelog_download_button.clicked()
+            create_chooser.assert_called_once_with(
+                title="下载 CHANGELOG", parent=dialog, action=MODULE.Gtk.FileChooserAction.SAVE,
+            )
+            self.assertTrue(dialog.get_visible())
+            self.assertTrue(self.window.changelog_download_button.get_sensitive())
+            self.assertFalse(self.window.busy)
+            chooser.get_filename.assert_not_called()
+            return MODULE.Gtk.ResponseType.CLOSE
+
+        with mock.patch.object(MODULE.Gtk.Dialog, "run", new=run), \
+                mock.patch.object(MODULE.Gtk, "FileChooserDialog", return_value=chooser) as create_chooser, \
+                mock.patch.object(self.window, "run_background") as background:
+            self.window.on_view_changelog(self.window.changelog_button)
+        chooser.set_current_folder.assert_called_once_with(str(self.path))
+        chooser.set_current_name.assert_called_once_with("CHANGELOG.rst")
+        chooser.set_do_overwrite_confirmation.assert_called_once_with(True)
+        chooser.destroy.assert_called_once_with()
+        background.assert_not_called()
+        self.assertIsNone(self.window.changelog_download_button)
+
+    def test_changelog_download_busy_state_and_completion_with_open_or_closed_viewer(self):
+        self.window.repository.path = self.path
+        self.window.repository.changelog_text.return_value = "version history"
+        destination = self.path / "download.rst"
+        for close_early in (False, True):
+            for error in (None, MODULE.GitError("download interrupted")):
+                with self.subTest(close_early=close_early, error=error):
+                    self.window.repository.download_changelog.reset_mock()
+                    self.window.repository.download_changelog.side_effect = error
+                    self.window.repository.download_changelog.return_value = None
+                    chooser = mock.Mock()
+                    chooser.run.return_value = MODULE.Gtk.ResponseType.OK
+                    chooser.get_filename.return_value = str(destination)
+                    buttons = []
+
+                    def finish():
+                        thread.call_args.kwargs["target"]()
+                        callback, result, message = idle_add.call_args.args
+                        callback(result, message)
+                        self.window.repository.download_changelog.assert_called_once_with(
+                            destination, all_versions=False,
+                        )
+                        self.assertFalse(self.window.busy)
+                        if error is None:
+                            show_error.assert_not_called()
+                        else:
+                            show_error.assert_called_once_with(str(error))
+
+                    def run(dialog):
+                        download, close = dialog.get_action_area().get_children()
+                        buttons.append(download)
+                        download.clicked()
+                        self.assertTrue(self.window.busy)
+                        self.assertFalse(download.get_sensitive())
+                        self.assertTrue(close.get_sensitive())
+                        self.window.repository.download_changelog.assert_not_called()
+                        download.clicked()
+                        create_chooser.assert_called_once_with(
+                            title="下载 CHANGELOG", parent=dialog, action=MODULE.Gtk.FileChooserAction.SAVE,
+                        )
+                        if not close_early:
+                            finish()
+                            self.assertTrue(download.get_sensitive())
+                            self.assertTrue(dialog.get_visible())
+                        return MODULE.Gtk.ResponseType.CLOSE
+
+                    with mock.patch.object(MODULE.Gtk.Dialog, "run", new=run), \
+                            mock.patch.object(MODULE.Gtk, "FileChooserDialog", return_value=chooser) as create_chooser, \
+                            mock.patch.object(MODULE.threading, "Thread") as thread, \
+                            mock.patch.object(MODULE.GLib, "idle_add") as idle_add, \
+                            mock.patch.object(MODULE.GLib, "timeout_add_seconds", return_value=42), \
+                            mock.patch.object(MODULE.GLib, "source_remove"), \
+                            mock.patch.object(self.window, "refresh"), \
+                            mock.patch.object(self.window, "show_error") as show_error:
+                        self.window.on_view_changelog(self.window.changelog_button)
+                        self.assertIsNone(self.window.changelog_download_button)
+                        if close_early:
+                            with mock.patch.object(buttons[0], "set_sensitive") as update_closed_button:
+                                finish()
+                            update_closed_button.assert_not_called()
 
     def test_help_menu_opens_markdown_in_builtin_reader(self):
         document = self.path / "HELP.md"

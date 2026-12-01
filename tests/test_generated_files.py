@@ -20,7 +20,7 @@ class GeneratedWorkspaceFilesTest(unittest.TestCase):
         (self.path / "source.txt").write_text("base\n")
         self.repo = MODULE.initialize_repository(self.path, "v1.0.0", "base", ["source.txt"])
 
-    def assert_generated_excluded(self, version):
+    def assert_generated_only_in_archive(self, version):
         tree = self.repo.run(["ls-tree", "-r", "--name-only", version]).splitlines()
         manifest = self.repo.manifest(version)
         archive = self.root / "release.zip"
@@ -29,14 +29,16 @@ class GeneratedWorkspaceFilesTest(unittest.TestCase):
             for name in MODULE.WORKSPACE_GENERATED_FILES:
                 self.assertNotIn(name, tree)
                 self.assertNotIn(name, manifest)
-                self.assertNotIn(name, bundle.namelist())
+                self.assertEqual(1, bundle.namelist().count(name))
                 self.assertTrue((self.path / name).is_file())
+            self.assertEqual((MODULE.workspace_version_value(version) + "\n").encode("utf-8"),
+                             bundle.read("VERSION"))
 
-    def test_initial_release_copies_template_and_excludes_both_local_files(self):
+    def test_initial_release_copies_template_and_keeps_generated_files_untracked(self):
         self.assertEqual(MODULE.workspace_gitignore_template_path().read_bytes(),
                          (self.path / ".gitignore").read_bytes())
         self.assertEqual("1.0.0\n", (self.path / "VERSION").read_text())
-        self.assert_generated_excluded("v1.0.0")
+        self.assert_generated_only_in_archive("v1.0.0")
         self.assertEqual([], self.repo.status())
         for name in MODULE.WORKSPACE_GENERATED_FILES:
             self.assertEqual(name + "\n", self.repo.run(["check-ignore", name]))
@@ -50,7 +52,7 @@ class GeneratedWorkspaceFilesTest(unittest.TestCase):
         self.repo.run(["tag", "-a", "v1.0.1", "-m", "legacy"])
         self.repo.run(["branch", "legacy"])
         self.repo.save_version("v1.0.2", "migrate", ["source.txt"])
-        self.assert_generated_excluded("v1.0.2")
+        self.assert_generated_only_in_archive("v1.0.2")
         self.assertIn(".gitignore", self.repo.manifest("v1.0.2"))
         self.assertEqual(b"# user rules\r\n*.tmp\r\n/CHANGELOG.rst\r\n/VERSION\r\n",
                          (self.path / ".gitignore").read_bytes())
@@ -70,7 +72,7 @@ class GeneratedWorkspaceFilesTest(unittest.TestCase):
         self.repo.run(["add", "-f", "VERSION", "CHANGELOG.rst"])
         self.repo.run(["commit", "-m", "legacy tracked state"])
         self.repo.save_version("v1.0.1", "stop tracking generated files", [])
-        self.assert_generated_excluded("v1.0.1")
+        self.assert_generated_only_in_archive("v1.0.1")
         self.assertEqual("1.0.1\n", (self.path / "VERSION").read_text())
         self.assertEqual([], self.repo.status())
 
@@ -79,7 +81,7 @@ class GeneratedWorkspaceFilesTest(unittest.TestCase):
         self.repo.save_version("feature/camera/v1.0.0-beta.0.0.1", "camera only", ["source.txt"])
         camera = "feature/camera/v1.0.0-beta.0.0.1"
         self.assertEqual(camera + "\n", (self.path / "VERSION").read_text())
-        self.assert_generated_excluded(MODULE.canonical_version(camera))
+        self.assert_generated_only_in_archive(MODULE.canonical_version(camera))
         self.repo.switch_branch("main")
         self.repo.create_branch("other", "v1.0.0")
         self.repo.save_version("other/v1.0.0-beta.0.0.1", "other only", ["source.txt"])
@@ -101,6 +103,7 @@ class GeneratedWorkspaceFilesTest(unittest.TestCase):
         downloaded = self.root / "download.rst"
         self.assertEqual(notes, (self.path / "CHANGELOG.rst").read_text())
         window = mock.Mock()
+        window.busy = False
         window.repository = self.repo
         window.run_background.side_effect = lambda _busy, operation, _success: operation()
         dialog = mock.Mock()
@@ -257,20 +260,199 @@ class GeneratedWorkspaceFilesTest(unittest.TestCase):
         self.repo.run(["add", "-f", "VERSION", "CHANGELOG.rst"])
         self.repo.run(["commit", "-m", "old tracked files"])
         self.repo.run(["tag", "v1.0.1"])
-        for manifest in (None, ["source.txt", "VERSION", "CHANGELOG.rst"]):
+        for manifest in (None, ["source.txt", "VERSION", "CHANGELOG.rst"], []):
             if manifest is not None:
                 self.repo._write_manifest("v1.0.1", manifest)
             archive = self.root / "old.zip"
             self.repo.export("v1.0.1", archive)
             with zipfile.ZipFile(archive) as bundle:
-                self.assertIn("source.txt", bundle.namelist())
-                self.assertNotIn("VERSION", bundle.namelist())
-                self.assertNotIn("CHANGELOG.rst", bundle.namelist())
-            materialized = self.root / ("with-manifest" if manifest else "without-manifest")
+                self.assertEqual(manifest != [], "source.txt" in bundle.namelist())
+                for name in MODULE.WORKSPACE_GENERATED_FILES:
+                    self.assertEqual(1, bundle.namelist().count(name))
+                self.assertEqual(b"1.0.1\n", bundle.read("VERSION"))
+                self.assertIn("* old tracked files", bundle.read("CHANGELOG.rst").decode("utf-8"))
+                if manifest == []:
+                    self.assertEqual(set(MODULE.WORKSPACE_GENERATED_FILES), set(bundle.namelist()))
+            materialized = self.root / ("no-manifest" if manifest is None else
+                                        "with-manifest" if manifest else "empty-manifest")
             self.repo.materialize("v1.0.1", materialized)
-            self.assertTrue((materialized / "source.txt").exists())
+            self.assertEqual(manifest != [], (materialized / "source.txt").exists())
             self.assertFalse((materialized / "VERSION").exists())
             self.assertFalse((materialized / "CHANGELOG.rst").exists())
+
+    def test_version_archive_uses_selected_release_and_reachable_history(self):
+        (self.path / "source.txt").write_text("second\n")
+        self.repo.save_version("v1.1.0", "第二版\n* 改进控制", ["source.txt"])
+        (self.path / "source.txt").write_text("later\n")
+        self.repo.save_version("v1.2.0", "later release", ["source.txt"])
+        unrelated = self.repo.run(["commit-tree", "v1.0.0^{tree}"], input="unrelated root\n").strip()
+        self.repo.run(["tag", "-a", "v0.9.0", unrelated, "-m", "unrelated release"])
+        self.repo.run(["tag", "-a", "branches/other/v1.0.0-beta.0.0.1", "v1.0.0^{commit}",
+                       "-m", "other branch beta"])
+        archive = self.root / "selected.zip"
+        self.repo.export("v1.1.0", archive)
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertEqual(b"1.1.0\n", bundle.read("VERSION"))
+            self.assertEqual(b"second\n", bundle.read("source.txt"))
+            notes = bundle.read("CHANGELOG.rst").decode("utf-8")
+        self.assertTrue(notes.startswith("^" * 39 + "\nChangelog for workspace\n"))
+        day = self.repo.run(["show", "-s", "--date=short", "--format=%ad", "v1.1.0^{commit}"]).strip()
+        heading = f"1.1.0 ({day})"
+        self.assertIn(f"{heading}\n{'-' * len(heading)}\n* 第二版\n* 改进控制\n", notes)
+        self.assertIn("1.0.0 (", notes)
+        self.assertIn("* base", notes)
+        self.assertNotIn("1.2.0 (", notes)
+        self.assertNotIn("later release", notes)
+        self.assertNotIn("unrelated release", notes)
+        self.assertNotIn("other branch beta", notes)
+
+    def test_beta_archive_uses_its_branch_when_another_branch_is_checked_out(self):
+        self.repo.create_branch("feature/camera", "v1.0.0")
+        prefix = "feature/camera/v1.0.0-beta."
+        self.repo.save_version(prefix + "0.0.1", "camera one", ["source.txt"])
+        self.repo.run(["tag", "-a", MODULE.canonical_version(prefix + "9"), "-m", "legacy nine"])
+        (self.path / "source.txt").write_text("camera ten\n")
+        selected = prefix + "0.0.10"
+        self.repo.save_version(selected, "相机十\n* 修复图像", ["source.txt"])
+        self.repo.run(["tag", "-a", MODULE.canonical_version(prefix + "0.0.11"), "-m", "later beta"])
+        self.repo.switch_branch("main")
+        self.repo.create_branch("other", "v1.0.0")
+        self.repo.save_version("other/v1.0.0-beta.0.0.1", "other beta", ["source.txt"])
+        self.repo.switch_branch("main")
+        self.repo.save_version("v1.1.0", "later main", ["source.txt"])
+        for reference in (selected, MODULE.canonical_version(selected),
+                          "refs/tags/" + MODULE.canonical_version(selected)):
+            with self.subTest(reference=reference):
+                archive = self.root / "camera.zip"
+                self.repo.export(reference, archive)
+                with zipfile.ZipFile(archive) as bundle:
+                    self.assertEqual((selected + "\n").encode("utf-8"), bundle.read("VERSION"))
+                    self.assertEqual(b"camera ten\n", bundle.read("source.txt"))
+                    notes = bundle.read("CHANGELOG.rst").decode("utf-8")
+                for text in ("1.0.0 (", prefix + "0.0.1 (", prefix + "9 (",
+                             selected + " (", "* 相机十", "* 修复图像"):
+                    self.assertIn(text, notes)
+                for text in ("later beta", "other beta", "later main", "branches/"):
+                    self.assertNotIn(text, notes)
+                self.assertLess(notes.index(selected + " ("), notes.index(prefix + "9 ("))
+                self.assertLess(notes.index(prefix + "9 ("), notes.index(prefix + "0.0.1 ("))
+        self.assertEqual("main", self.repo.current_branch())
+
+    def test_same_commit_release_tags_are_limited_by_numeric_version(self):
+        for version, message in (("v1.0.1", "first"), ("v1.0.2", "selected"), ("v1.0.10", "tenth")):
+            self.repo.run(["tag", "-a", version, "-m", message])
+        archive = self.root / "same-commit.zip"
+        self.repo.export("v1.0.2", archive)
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertEqual(b"1.0.2\n", bundle.read("VERSION"))
+            notes = bundle.read("CHANGELOG.rst").decode("utf-8")
+        for version in ("1.0.0 (", "1.0.1 (", "1.0.2 ("):
+            self.assertIn(version, notes)
+        self.assertNotIn("1.0.10 (", notes)
+        self.assertNotIn("* tenth", notes)
+        self.assertLess(notes.index("1.0.2 ("), notes.index("1.0.1 ("))
+
+    def test_archive_ignores_working_files_and_preserves_local_state(self):
+        (self.path / "source.txt").write_text("staged\n")
+        self.repo.run(["add", "source.txt"])
+        (self.path / "source.txt").write_text("unstaged\n")
+        (self.path / "untracked.txt").write_text("untracked\n")
+        (self.path / "VERSION").write_bytes(b"invalid draft\xff\n")
+        (self.path / "CHANGELOG.rst").write_bytes(b"manual draft\xff\n")
+        refs = self.repo._local_refs()
+        index = self.repo._git_path("index").read_bytes()
+        config = self.repo._git_path("config").read_bytes()
+        metadata = {path.relative_to(self.repo.metadata_path): path.read_bytes()
+                    for path in self.repo.metadata_path.rglob("*") if path.is_file()}
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    for name in MODULE.WORKSPACE_GENERATED_FILES:
+                        (self.path / name).unlink()
+                originals = {name: (self.path / name).read_bytes() if not missing else None
+                             for name in MODULE.WORKSPACE_GENERATED_FILES}
+                archive = self.root / "independent.zip"
+                self.repo.export("v1.0.0", archive)
+                with zipfile.ZipFile(archive) as bundle:
+                    self.assertEqual(b"1.0.0\n", bundle.read("VERSION"))
+                    self.assertEqual(b"base\n", bundle.read("source.txt"))
+                    self.assertIn("* base", bundle.read("CHANGELOG.rst").decode("utf-8"))
+                    self.assertNotIn("untracked.txt", bundle.namelist())
+                for name, original in originals.items():
+                    if original is None:
+                        self.assertFalse((self.path / name).exists())
+                    else:
+                        self.assertEqual(original, (self.path / name).read_bytes())
+                self.assertEqual(refs, self.repo._local_refs())
+                self.assertEqual(index, self.repo._git_path("index").read_bytes())
+                self.assertEqual(config, self.repo._git_path("config").read_bytes())
+                self.assertEqual(metadata, {path.relative_to(self.repo.metadata_path): path.read_bytes()
+                                           for path in self.repo.metadata_path.rglob("*") if path.is_file()})
+                self.assertEqual("unstaged\n", (self.path / "source.txt").read_text())
+                self.assertEqual("untracked\n", (self.path / "untracked.txt").read_text())
+
+    def test_commit_branch_and_nonversion_tag_exports_do_not_infer_a_version(self):
+        self.repo.run(["tag", "snapshot"])
+        self.repo.run(["branch", "v2.0.0"])
+        commit = self.repo.run(["rev-parse", "HEAD"]).strip()
+        for reference in (commit, "HEAD", "main", "v2.0.0", "refs/heads/v2.0.0",
+                          "snapshot", "refs/tags/snapshot"):
+            with self.subTest(reference=reference):
+                archive = self.root / "plain.zip"
+                self.repo.export(reference, archive)
+                with zipfile.ZipFile(archive) as bundle:
+                    self.assertEqual(b"base\n", bundle.read("source.txt"))
+                    for name in MODULE.WORKSPACE_GENERATED_FILES:
+                        self.assertNotIn(name, bundle.namelist())
+
+    def test_legacy_generated_directories_are_replaced_with_single_root_files(self):
+        for name in MODULE.WORKSPACE_GENERATED_FILES:
+            target = self.path / name
+            target.unlink()
+            target.mkdir()
+            (target / "old.txt").write_text("legacy directory\n")
+        self.repo.run(["add", "-f", *MODULE.WORKSPACE_GENERATED_FILES])
+        self.repo.run(["commit", "-m", "legacy directories"])
+        self.repo.run(["tag", "-a", "v1.0.1", "-m", "replace directories in archive"])
+        archive = self.root / "directories.zip"
+        self.repo.export("v1.0.1", archive)
+        with zipfile.ZipFile(archive) as bundle:
+            for name in MODULE.WORKSPACE_GENERATED_FILES:
+                self.assertEqual(1, bundle.namelist().count(name))
+                self.assertFalse(any(path.startswith(name + "/") for path in bundle.namelist()))
+                self.assertTrue((self.path / name).is_dir())
+            self.assertEqual(b"1.0.1\n", bundle.read("VERSION"))
+
+    def test_tag_change_during_archive_keeps_code_and_notes_on_the_selected_object(self):
+        (self.path / "source.txt").write_text("newer code\n")
+        self.repo.save_version("v1.1.0", "newer notes", ["source.txt"])
+        original_run = self.repo.run
+
+        def run(arguments, **kwargs):
+            if "archive" in arguments:
+                original_run(["tag", "-f", "v1.0.0", "v1.1.0^{commit}"])
+            return original_run(arguments, **kwargs)
+
+        archive = self.root / "fixed-object.zip"
+        with mock.patch.object(self.repo, "run", side_effect=run):
+            self.repo.export("v1.0.0", archive)
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertEqual(b"base\n", bundle.read("source.txt"))
+            self.assertEqual(b"1.0.0\n", bundle.read("VERSION"))
+            notes = bundle.read("CHANGELOG.rst").decode("utf-8")
+        self.assertIn("* base", notes)
+        self.assertNotIn("newer notes", notes)
+
+    def test_shallow_version_download_preserves_existing_archive(self):
+        shallow = self.root / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth=1", self.path.as_uri(), str(shallow)], check=True)
+        repo = MODULE.GitRepository(shallow)
+        archive = self.root / "shallow.zip"
+        archive.write_bytes(b"existing archive")
+        with self.assertRaisesRegex(MODULE.GitError, "浅克隆"):
+            repo.export("v1.0.0", archive)
+        self.assertEqual(b"existing archive", archive.read_bytes())
+        self.assertEqual([], list(self.root.glob(".cvm-export-*")))
 
     def test_failed_sync_keeps_recovery_stash_ready_to_restore_index(self):
         remote = self.root / "origin.git"

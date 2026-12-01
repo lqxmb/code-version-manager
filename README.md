@@ -52,7 +52,11 @@ python3 tests/verify_workspace_copy.py /path/to/workspace
 
 没有显示服务时，依赖真实 GTK 控件的用例会跳过；运行 UI 回归时需要可用显示服务或已安装的 Xvfb。测试使用 `importlib` 独立加载源码模块；配置测试应将设置路径重定向到临时目录。
 
+CHANGELOG 界面回归验证历史工具条与查看弹窗的按钮顺序、保存窗口的父窗口、取消后保持查看、下载忙碌状态及弹窗关闭后的后台回调。
+
 `tests/test_general_robustness.py` 覆盖配置原子保存、Git 忽略反选、历史归档与 ZIP 失败保护、附件 API 编码、后台回调失效、引用完成后的刷新失败及 linked worktree 存储统计。Release 测试只模拟 gh 与 HTTP 响应，同步测试只访问临时 bare 仓库；完整验证应记录实际执行和跳过的 GTK 用例。历史物化使用磁盘归档逐项读取，软件 Release 上传使用 gh 授权的二进制附件 API，不增加 Python 依赖。
+
+版本 ZIP 回归同时覆盖包内 VERSION 与 CHANGELOG 的生成：正式版与 beta、旧版本和跨分支下载、同提交多标签、三种清单状态、旧同名文件替换及工作区独立性。生成文件专项和归档健壮性测试须验证写入失败、目标并发变化时保留已有 ZIP；历史比较仍排除两个生成文件。
 
 ## 构建 Debian 软件包
 

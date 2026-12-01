@@ -209,9 +209,10 @@ class ArchiveRobustnessTest(WorkspaceFixture):
                 self.assertEqual([], list(self.root.glob('.cvm-export-*')))
                 self.repo.export('v1.0.0', destination)
                 with zipfile.ZipFile(destination) as bundle:
-                    self.assertEqual(paths == [], not bool(bundle.namelist()))
-                    self.assertNotIn('VERSION', bundle.namelist())
-                    self.assertNotIn('CHANGELOG.rst', bundle.namelist())
+                    code_paths = set(bundle.namelist()) - set(MODULE.WORKSPACE_GENERATED_FILES)
+                    self.assertEqual(paths == [], not bool(code_paths))
+                    self.assertEqual(b'1.0.0\n', bundle.read('VERSION'))
+                    self.assertIn('* initial', bundle.read('CHANGELOG.rst').decode('utf-8'))
 
     def test_copy_failure_symlink_and_concurrent_target_change_preserve_existing_files(self):
         destination = self.root / 'release.zip'
@@ -236,6 +237,29 @@ class ArchiveRobustnessTest(WorkspaceFixture):
             self.repo.export('v1.0.0', link)
         self.assertEqual(b'concurrent edit', destination.read_bytes())
         self.assertEqual([], list(self.root.glob('.cvm-export-*')))
+
+    def test_generated_file_write_or_flush_failure_preserves_existing_archive(self):
+        destination = self.root / 'release.zip'
+        original_write = MODULE.zipfile.ZipFile.writestr
+
+        def write(bundle, member, content, *args, **kwargs):
+            name = member.filename if isinstance(member, MODULE.zipfile.ZipInfo) else member
+            if name == 'CHANGELOG.rst':
+                raise OSError('generated file interrupted')
+            return original_write(bundle, member, content, *args, **kwargs)
+
+        for paths in (['source.txt'], [], None):
+            for failure in ('write', 'fsync'):
+                with self.subTest(paths=paths, failure=failure), \
+                        mock.patch.object(self.repo, 'manifest', return_value=paths):
+                    destination.write_bytes(b'previous export')
+                    patcher = (mock.patch.object(MODULE.zipfile.ZipFile, 'writestr', new=write)
+                               if failure == 'write' else
+                               mock.patch.object(MODULE.os, 'fsync', side_effect=OSError('flush interrupted')))
+                    with patcher, self.assertRaises(OSError):
+                        self.repo.export('v1.0.0', destination)
+                    self.assertEqual(b'previous export', destination.read_bytes())
+                    self.assertEqual([], list(self.root.glob('.cvm-export-*')))
 
     def test_materialize_cannot_write_through_existing_parent_symlink(self):
         snapshot = self.root / 'snapshot'

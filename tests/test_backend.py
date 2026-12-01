@@ -150,7 +150,7 @@ class GitRepositoryTest(unittest.TestCase):
         archive = self.path / "release.zip"
         self.repository.export("v1.7.8.9.7", archive)
         with zipfile.ZipFile(archive) as bundle:
-            self.assertNotIn("VERSION", bundle.namelist())
+            self.assertEqual(b"1.7.8.9.7\n", bundle.read("VERSION"))
 
     def test_main_publication_always_creates_and_updates_version(self):
         for version in ("v0.0.2", "v0.0.3", "v0.0.4"):
@@ -305,7 +305,7 @@ class GitRepositoryTest(unittest.TestCase):
         archive = self.path / "release.zip"
         self.repository.export("v0.0.2", archive)
         with zipfile.ZipFile(archive) as bundle:
-            self.assertNotIn("CHANGELOG.rst", bundle.namelist())
+            self.assertEqual(generated, bundle.read("CHANGELOG.rst").decode("utf-8"))
         self.repository.update_version_message("v0.0.2", "edited description")
         self.repository.delete_version("v0.0.2")
         self.assertNotIn("0.0.2 (", changelog.read_text(encoding="utf-8"))
@@ -695,7 +695,8 @@ class GitRepositoryTest(unittest.TestCase):
             self.assertIn("src/main.txt", names)
             self.assertNotIn("src/vendor/ignored.bin", names)
             self.assertIn(".gitignore", names)
-            self.assertNotIn("CHANGELOG.rst", names)
+            self.assertIn("CHANGELOG.rst", names)
+            self.assertEqual(b"0.0.1\n", bundle.read("VERSION"))
 
     def test_initialize_refreshes_notes_and_preserves_existing_gitignore(self):
         root = self.path / "new-workspace"
@@ -1020,7 +1021,7 @@ class BranchReleaseWorkflowTest(unittest.TestCase):
         archive = self.root / "preview.zip"
         self.repository.export(version, archive)
         with zipfile.ZipFile(archive) as bundle:
-            self.assertNotIn("VERSION", bundle.namelist())
+            self.assertEqual(b"test1/v0.2.0-beta.0.0.10\n", bundle.read("VERSION"))
         notes = "test1/v0.2.0-beta.0.0.10 (2026-11-03)"
         (self.path / "CHANGELOG.rst").write_text(
             f"{notes}\n{'-' * len(notes)}\n* preview notes\n", encoding="utf-8",
@@ -2440,6 +2441,7 @@ class DownloadChangelogTest(unittest.TestCase):
         self.workspace.mkdir()
         self.destination = self.root / "custom-history.rst"
         self.window = mock.Mock()
+        self.window.busy = False
         self.window.repository.path = self.workspace
         self.window.history_scope_combo.get_active_id.return_value = "current"
         self.window.repository.download_changelog.side_effect = (
@@ -2521,6 +2523,25 @@ class DownloadChangelogTest(unittest.TestCase):
         MODULE.VersionManagerWindow.on_download_changelog(self.window, None)
         self.chooser.assert_not_called()
         self.window.run_background.assert_not_called()
+
+    def test_busy_download_does_not_open_another_save_dialog(self):
+        self.window.busy = True
+        MODULE.VersionManagerWindow.on_download_changelog(self.window, None)
+        self.chooser.assert_not_called()
+        self.window.run_background.assert_not_called()
+
+    def test_workspace_change_during_save_does_not_start_download(self):
+        repository = self.window.repository
+
+        def choose():
+            self.window.repository = mock.Mock()
+            return MODULE.Gtk.ResponseType.OK
+
+        self.dialog.run.side_effect = choose
+        MODULE.VersionManagerWindow.on_download_changelog(self.window, None)
+        self.window.run_background.assert_not_called()
+        repository.download_changelog.assert_not_called()
+        self.dialog.destroy.assert_called_once_with()
 
     def test_download_errors_use_background_error_handler(self):
         for error in (MODULE.GitError("目标路径必须是普通文件"), OSError("磁盘写入失败")):
