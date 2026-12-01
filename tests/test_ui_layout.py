@@ -222,6 +222,44 @@ class WindowLayoutTest(unittest.TestCase):
     def selected_indices(self):
         return [path.get_indices()[0] for path in self.selection.get_selected_rows()[1]]
 
+    def history_key(self, keyval):
+        tree = self.window.history_tree
+        event = MODULE.Gdk.Event.new(MODULE.Gdk.EventType.KEY_PRESS)
+        event.window = tree.get_window()
+        event.keyval = keyval
+        event.state = MODULE.Gdk.ModifierType(0)
+        event.set_device(tree.get_display().get_default_seat().get_keyboard())
+        return tree.event(event)
+
+    def history_button(self, index, column, kind, timestamp, x_offset=5, modifiers=0):
+        tree = self.window.history_tree
+        area = tree.get_background_area(MODULE.Gtk.TreePath.new_from_indices([index]), column)
+        event = MODULE.Gdk.Event.new(kind)
+        event.window = tree.get_bin_window()
+        event.send_event = True
+        event.time = timestamp
+        event.x, event.y = area.x + x_offset, area.y + 5
+        event.button = 1
+        event.state = MODULE.Gdk.ModifierType(modifiers)
+        event.set_device(tree.get_display().get_default_seat().get_pointer())
+        return MODULE.Gtk.main_do_event(event)
+
+    def history_click(self, index, column, timestamp, x_offset=5, modifiers=0):
+        self.history_button(index, column, MODULE.Gdk.EventType.BUTTON_PRESS,
+                            timestamp, x_offset, modifiers)
+        self.history_button(index, column, MODULE.Gdk.EventType.BUTTON_RELEASE,
+                            timestamp + 1, x_offset, modifiers)
+
+    def history_double_click(self, index, column, timestamp, x_offset=5):
+        delay = self.window.get_settings().get_property("gtk-double-click-time") // 2
+        self.history_click(index, column, timestamp, x_offset)
+        self.history_button(index, column, MODULE.Gdk.EventType.BUTTON_PRESS,
+                            timestamp + delay, x_offset)
+        self.history_button(index, column, MODULE.Gdk.EventType.DOUBLE_BUTTON_PRESS,
+                            timestamp + delay, x_offset)
+        self.history_button(index, column, MODULE.Gdk.EventType.BUTTON_RELEASE,
+                            timestamp + delay + 1, x_offset)
+
     def test_layout_keeps_actions_visible_and_in_confirmed_order(self):
         window = self.window
         self.assertEqual("帮助", window.help_button.get_label())
@@ -449,6 +487,187 @@ class WindowLayoutTest(unittest.TestCase):
             window.on_compare_selected(None)
         background.assert_not_called()
 
+    def test_comparison_columns_activate_single_or_pair_once_by_mouse_and_enter(self):
+        window = self.window
+        window.show_all()
+        self.drain_events()
+        case = 0
+        for column in window.history_compare_columns:
+            for paired in (False, True):
+                for trigger in (None, MODULE.Gdk.KEY_Return, MODULE.Gdk.KEY_KP_Enter):
+                    with self.subTest(column=column.get_title(), paired=paired, trigger=trigger):
+                        case += 1
+                        window.history_tree.set_cursor(MODULE.Gtk.TreePath.new_from_indices([0]), column, False)
+                        if paired:
+                            self.select(2)
+                        window.repository.compare.reset_mock()
+                        with mock.patch.object(window, "run_background") as background:
+                            if trigger is None:
+                                self.history_double_click(0, column, case * 2000)
+                            else:
+                                self.assertTrue(self.history_key(trigger))
+                            background.assert_called_once()
+                            background.call_args.args[1]()
+                        expected = (self.entries[2].reference, self.entries[0].reference) if paired \
+                            else (self.entries[0].reference,)
+                        window.repository.compare.assert_called_once_with(*expected)
+                        self.assertEqual([0, 2] if paired else [0], self.selected_indices())
+        window.repository.commit_details.assert_not_called()
+
+    def test_version_column_keeps_details_with_single_or_pair_selection(self):
+        window = self.window
+        window.repository.commit_details.return_value = "version details"
+        window.show_all()
+        self.drain_events()
+        titles = []
+
+        def close_details(dialog):
+            titles.append(dialog.get_title())
+            return MODULE.Gtk.ResponseType.CLOSE
+
+        for paired in (False, True):
+            for case, trigger in enumerate((None, MODULE.Gdk.KEY_Return, MODULE.Gdk.KEY_KP_Enter)):
+                with self.subTest(paired=paired, trigger=trigger):
+                    window.history_tree.set_cursor(MODULE.Gtk.TreePath.new_from_indices([0]),
+                                                   window.version_column, False)
+                    if paired:
+                        self.select(2)
+                    window.repository.commit_details.reset_mock()
+                    with mock.patch.object(MODULE.Gtk.Dialog, "run", new=close_details), \
+                            mock.patch.object(window, "run_background") as background:
+                        if trigger is None:
+                            self.history_double_click(0, window.version_column, 2000 * (case + 1 + paired * 3))
+                        else:
+                            self.assertTrue(self.history_key(trigger))
+                    window.repository.commit_details.assert_called_once_with(self.entries[0].reference)
+                    background.assert_not_called()
+        self.assertEqual(["版本详情"] * 6, titles)
+        window.repository.compare.assert_not_called()
+
+    def test_double_click_restores_pair_order_but_unselected_row_compares_current(self):
+        window = self.window
+        column = window.history_compare_columns[0]
+        window.show_all()
+        self.drain_events()
+        self.select(2, 0)
+        with mock.patch.object(window, "run_background") as background:
+            self.history_click(0, column, 1000)
+            self.assertEqual([0], self.selected_indices())
+            background.assert_not_called()
+            self.history_button(0, column, MODULE.Gdk.EventType.BUTTON_PRESS, 1100)
+            self.history_button(0, column, MODULE.Gdk.EventType.DOUBLE_BUTTON_PRESS, 1100)
+            self.history_button(0, column, MODULE.Gdk.EventType.BUTTON_RELEASE, 1101)
+            background.assert_called_once()
+            background.call_args.args[1]()
+        window.repository.compare.assert_called_once_with(self.entries[2].reference, self.entries[0].reference)
+        self.assertEqual([2, 0], window.history_selection_order)
+        window.repository.compare.reset_mock()
+        with mock.patch.object(window, "run_background") as background:
+            self.history_double_click(1, column, 4000)
+            background.assert_called_once()
+            background.call_args.args[1]()
+        window.repository.compare.assert_called_once_with(self.entries[1].reference)
+        self.assertEqual([1], self.selected_indices())
+
+    def test_stale_or_moved_double_click_does_not_restore_old_pair(self):
+        window = self.window
+        column = window.history_compare_columns[0]
+        window.show_all()
+        self.drain_events()
+        settings = window.get_settings()
+        for case, reason in enumerate(("expired", "distance", "keyboard", "repository", "entries")):
+            with self.subTest(reason=reason):
+                self.selection.unselect_all()
+                self.select(0, 2)
+                timestamp = (case + 1) * 4000
+                self.history_click(0, column, timestamp)
+                timestamp += settings.get_property("gtk-double-click-time") // 2
+                x_offset = 5
+                if reason == "expired":
+                    timestamp += settings.get_property("gtk-double-click-time")
+                elif reason == "distance":
+                    x_offset += settings.get_property("gtk-double-click-distance") + 1
+                elif reason == "keyboard":
+                    self.history_key(MODULE.Gdk.KEY_Escape)
+                elif reason == "repository":
+                    window.repository = mock.Mock()
+                else:
+                    window.history_entries[2] = MODULE.HistoryEntry(
+                        "a" * 40, "a" * 7, "today", "changed", ("v2.0.0",),
+                    )
+                with mock.patch.object(window, "run_background"):
+                    self.history_double_click(0, column, timestamp, x_offset)
+                self.assertEqual([0], self.selected_indices())
+
+    def test_modified_click_is_left_to_native_selection(self):
+        window = self.window
+        window.show_all()
+        self.drain_events()
+        for modifier in (MODULE.Gdk.ModifierType.CONTROL_MASK, MODULE.Gdk.ModifierType.SHIFT_MASK):
+            with self.subTest(modifier=modifier), mock.patch.object(window, "run_background") as background:
+                event = mock.Mock(type=MODULE.Gdk.EventType.BUTTON_PRESS, button=1,
+                                  window=window.history_tree.get_bin_window(), state=modifier)
+                self.assertFalse(window.on_history_button_press(window.history_tree, event))
+                self.assertIsNone(window.history_click)
+                background.assert_not_called()
+
+    def test_remark_mouse_and_enter_keep_edit_or_read_only_behavior(self):
+        window = self.window
+        window.show_all()
+        self.drain_events()
+        for read_only in (False, True):
+            window.history_entries[0] = MODULE.HistoryEntry(
+                "0" * 40, "0" * 7, "today", "release", ("v0.0.4",), read_only=read_only, remark="note",
+            )
+            for case, trigger in enumerate((None, MODULE.Gdk.KEY_Return, MODULE.Gdk.KEY_KP_Enter)):
+                with self.subTest(read_only=read_only, trigger=trigger):
+                    window.history_tree.set_cursor(MODULE.Gtk.TreePath.new_from_indices([0]),
+                                                   window.remark_column, False)
+                    window.repository.preview_version_remark.reset_mock()
+                    with mock.patch.object(window, "run_background") as background, \
+                            mock.patch.object(window, "prompt_version_remark") as prompt:
+                        if trigger is None:
+                            self.history_double_click(0, window.remark_column,
+                                                      (case + 1 + read_only * 3) * 2000)
+                        else:
+                            self.assertTrue(self.history_key(trigger))
+                        if read_only:
+                            prompt.assert_called_once_with("v0.0.4", "note", read_only=True)
+                            background.assert_not_called()
+                        else:
+                            background.assert_called_once()
+                            background.call_args.args[1]()
+                            window.repository.preview_version_remark.assert_called_once_with("v0.0.4")
+                            prompt.assert_not_called()
+        window.repository.compare.assert_not_called()
+        window.repository.commit_details.assert_not_called()
+
+    def test_history_activation_ignores_missing_selection_rows_repository_and_busy(self):
+        window = self.window
+        window.show_all()
+        self.drain_events()
+        repo = window.repository
+        for column in [window.version_column, *window.history_compare_columns, window.remark_column]:
+            window.history_tree.set_cursor(MODULE.Gtk.TreePath.new_from_indices([0]), column, False)
+            self.selection.unselect_all()
+            with mock.patch.object(window, "run_background") as background, \
+                    mock.patch.object(window, "prompt_version_remark") as prompt:
+                for key in (MODULE.Gdk.KEY_Return, MODULE.Gdk.KEY_KP_Enter):
+                    self.assertTrue(self.history_key(key))
+                for path in (None, MODULE.Gtk.TreePath.new_from_indices([99])):
+                    window.on_history_activated(window.history_tree, path, column)
+                self.select(0)
+                for missing_repository in (False, True):
+                    window.busy = not missing_repository
+                    window.repository = None if missing_repository else repo
+                    self.history_double_click(0, column, 1000)
+                    self.assertTrue(self.history_key(MODULE.Gdk.KEY_Return))
+                window.busy, window.repository = False, repo
+            background.assert_not_called()
+            prompt.assert_not_called()
+        repo.commit_details.assert_not_called()
+        repo.compare.assert_not_called()
+
     def test_third_selection_evicts_oldest_even_when_display_order_differs(self):
         self.select(2, 0, 1)
         self.assertEqual([0, 1], self.selected_indices())
@@ -472,7 +691,11 @@ class WindowLayoutTest(unittest.TestCase):
         self.assertEqual([2, 3], self.selected_indices())
 
     def test_refresh_clears_selection_and_recomputes_single_row_actions(self):
+        self.window.show_all()
+        self.drain_events()
         self.select(0, 2)
+        self.history_click(0, self.window.history_compare_columns[0], 1000)
+        self.assertIsNotNone(self.window.history_click)
         repository = self.window.repository
         repository.status.return_value = []
         repository.history.return_value = self.entries
@@ -484,8 +707,24 @@ class WindowLayoutTest(unittest.TestCase):
             self.window.refresh(update_remote=False)
         self.assertEqual([], self.selected_indices())
         self.assertEqual([], self.window.history_selection_order)
+        self.assertIsNone(self.window.history_click)
         self.assertFalse(self.window.compare_button.get_sensitive())
         self.assertFalse(self.window.delete_button.get_sensitive())
+
+    def test_workspace_change_clears_click_before_refresh(self):
+        window = self.window
+        window.show_all()
+        self.drain_events()
+        self.select(0, 2)
+        self.history_click(0, window.history_compare_columns[0], 1000)
+        self.assertIsNotNone(window.history_click)
+        repository = mock.Mock(path=self.path)
+        with mock.patch.object(MODULE, "GitRepository", return_value=repository), \
+                mock.patch.object(window, "_save_repository_path"), \
+                mock.patch.object(window, "refresh"):
+            window.load_workspace(self.path)
+        self.assertIs(repository, window.repository)
+        self.assertIsNone(window.history_click)
 
     def test_long_results_and_paths_do_not_change_main_window_geometry(self):
         window = self.window

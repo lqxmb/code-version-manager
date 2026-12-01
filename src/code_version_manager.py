@@ -5633,14 +5633,20 @@ class GitRepository:
             raise GitError(f"没有找到 {tool_label}，请先安装或在“设置”中选择其他对比工具。")
         with tempfile.TemporaryDirectory(prefix="code-version-manager-compare-") as temporary:
             root = Path(temporary)
-            left_directory = root / "left"
+            left_label = display_version(canonical_version(left)) if parse_version_tag(left) else left
+            left_directory = root / ("left_" + reference_folder_name(left_label, "version")[:120])
+            left_title = f"{left_label}（历史版本）"
             self.materialize(left, left_directory)
             if right:
-                right_directory = root / "right"
+                right_label = display_version(canonical_version(right)) if parse_version_tag(right) else right
+                right_directory = root / ("right_" + reference_folder_name(right_label, "version")[:120])
+                right_title = f"{right_label}（历史版本）"
                 self.materialize(right, right_directory)
                 read_only_option = "-readonly"
             else:
                 right_directory = self.path
+                branch = self.current_branch()
+                right_title = f"当前工作区 · {branch}" if branch else "当前工作区（游离 HEAD）"
                 read_only_option = "-leftreadonly"
             environment = os.environ.copy()
             command = [command_name]
@@ -5648,6 +5654,11 @@ class GitRepository:
                 config_home = prepare_bcompare_config(root)
                 environment["XDG_CONFIG_HOME"] = str(config_home)
                 command.extend(["-solo", read_only_option, f"-filters={BCOMPARE_FILTER}"])
+                command.extend([f"-lefttitle={left_title}", f"-righttitle={right_title}"])
+            elif compare_tool == "meld":
+                command.extend(["--label", left_title, "--label", right_title])
+            else:
+                command.extend(["--L1", left_title, "--L2", right_title])
             command.extend([str(left_directory), str(right_directory)])
             result = subprocess.run(
                 command,
@@ -6647,6 +6658,17 @@ class SoftwareReleaseDialog(Gtk.Dialog):
             self.batch.cleanup()
 
 
+@dataclass(frozen=True)
+class _HistoryClickSnapshot:
+    repository: GitRepository
+    entry: HistoryEntry
+    column: Gtk.TreeViewColumn
+    selected: Tuple[HistoryEntry, ...]
+    time: int
+    x: float
+    y: float
+
+
 class VersionManagerWindow(Gtk.ApplicationWindow):
     def __init__(self, application: Gtk.Application, initial_path: Path):
         super().__init__(application=application, title=APP_NAME)
@@ -6662,6 +6684,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         self.workspace_path = initial_path.expanduser().resolve()
         self.history_entries: List[HistoryEntry] = []
         self.history_selection_order: List[int] = []
+        self.history_click: Optional[_HistoryClickSnapshot] = None
         self.updating_history_selection = False
         self.operation_logs: Dict[Path, List[OperationLogEntry]] = {}
         self.log_window: Optional[Gtk.Window] = None
@@ -7238,7 +7261,9 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         selection = self.history_tree.get_selection()
         selection.set_mode(Gtk.SelectionMode.MULTIPLE)
         selection.connect("changed", self.on_history_selection_changed)
-        self.history_tree.connect("row-activated", self.on_history_activated)
+        self.history_tree.connect("row-activated", self._on_history_row_activated)
+        self.history_tree.connect("button-press-event", self.on_history_button_press)
+        self.history_tree.connect("key-press-event", self.on_history_key_press)
         self.history_tree.set_has_tooltip(True)
         self.history_tree.connect("query-tooltip", self._history_remark_tooltip)
         columns = (
@@ -7247,6 +7272,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             ("修改说明", 2, 520),
             ("提交", 3, 100),
         )
+        self.history_compare_columns: List[Gtk.TreeViewColumn] = []
         for title, index, width in columns:
             renderer = Gtk.CellRendererText()
             renderer.set_property("ellipsize", 3)
@@ -7254,6 +7280,10 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             column.set_min_width(width)
             column.set_resizable(True)
             self.history_tree.append_column(column)
+            if index == 0:
+                self.version_column = column
+            else:
+                self.history_compare_columns.append(column)
         renderer = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END)
         self.remark_column = Gtk.TreeViewColumn("备注", renderer, text=5)
         self.remark_column.set_min_width(180)
@@ -7264,6 +7294,78 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
         scroll.add(self.history_tree)
         return scroll
+
+    def _on_history_row_activated(self, tree, path, column) -> None:
+        event = Gtk.get_current_event()
+        if (column in self.history_compare_columns and event is not None
+                and event.type in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.DOUBLE_BUTTON_PRESS)):
+            # Mouse comparison is dispatched below; GTK's gesture controller can
+            # also emit this signal before the legacy button-press handler runs.
+            return
+        self.on_history_activated(tree, path, column)
+
+    def on_history_key_press(self, tree, event) -> bool:
+        self.history_click = None
+        if event.keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            return False
+        if event.state & Gtk.accelerator_get_default_mod_mask():
+            return False
+        path, column = tree.get_cursor()
+        if path is not None and self.selected_history():
+            self.on_history_activated(tree, path, column or self.version_column)
+        # Consume Enter so GTK cannot also activate the row or change its selection.
+        return True
+
+    def on_history_button_press(self, tree, event) -> bool:
+        if event.type not in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.DOUBLE_BUTTON_PRESS):
+            return False
+        previous = self.history_click
+        self.history_click = None
+        if (event.button != 1 or event.window != tree.get_bin_window()
+                or event.state & Gtk.accelerator_get_default_mod_mask()
+                or not self.repository or self.busy):
+            return False
+        row = tree.get_path_at_pos(int(event.x), int(event.y))
+        if row is None:
+            return False
+        path, column = row[:2]
+        indices = path.get_indices()
+        if column not in self.history_compare_columns or not indices:
+            return False
+        index = indices[0]
+        if not 0 <= index < len(self.history_entries):
+            return False
+        if event.type == Gdk.EventType.DOUBLE_BUTTON_PRESS:
+            # The second ordinary press already dispatched the double click.
+            return True
+        entry = self.history_entries[index]
+        settings = tree.get_settings()
+        if (previous is not None and previous.repository is self.repository
+                and previous.entry == entry and previous.column is column
+                and ((event.time - previous.time) & 0xffffffff) <= settings.get_property("gtk-double-click-time")
+                and abs(event.x - previous.x) <= settings.get_property("gtk-double-click-distance")
+                and abs(event.y - previous.y) <= settings.get_property("gtk-double-click-distance")
+                and all(item in self.history_entries for item in previous.selected)):
+            if previous.selected:
+                selection = tree.get_selection()
+                selection.unselect_all()
+                for item in previous.selected:
+                    selection.select_path(Gtk.TreePath.new_from_indices([self.history_entries.index(item)]))
+            self.on_history_activated(tree, path, column)
+            return True
+        selected = self.selected_history()
+        # GTK collapses a multiple selection on the first unmodified click.
+        # Keep its original order only when clicking one of the two selected rows.
+        pair = tuple(self.history_entries[item] for item in self.history_selection_order) \
+            if len(selected) == 2 and entry in selected else ()
+        self.history_click = _HistoryClickSnapshot(
+            self.repository, entry, column, pair, event.time, event.x, event.y,
+        )
+        # Match an ordinary unmodified click while keeping GTK's separate click
+        # counter out of comparison dispatch. Ctrl/Shift clicks remain native.
+        tree.grab_focus()
+        tree.set_cursor(path, column, False)
+        return True
 
     def _history_remark_tooltip(self, tree, x, y, keyboard, tooltip) -> bool:
         if keyboard:
@@ -7467,6 +7569,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         if not resolved.is_dir():
             self.show_error("所选工作空间不存在。")
             return
+        self.history_click = None
         self.background_generation += 1
         if self.busy:
             self._end_background()
@@ -7499,6 +7602,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             self.show_error(history_error)
 
     def _invalidate_requests(self) -> None:
+        self.history_click = None
         self.background_alive = False
         self.background_generation += 1
         if self.background_timer is not None:
@@ -7822,6 +7926,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
 
     def refresh(self, check_remote: bool = True, update_remote: bool = True) -> None:
         self._refresh_recovery_cleanup_button()
+        self.history_click = None
         self.history_selection_order = []
         self.history_tree.get_selection().unselect_all()
         if not self.repository:
@@ -9875,8 +9980,11 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             )
 
     def on_history_activated(self, _tree, path, _column) -> None:
-        index = path.get_indices()[0]
-        if not self.repository or self.busy or index >= len(self.history_entries):
+        indices = path.get_indices() if path is not None else ()
+        if not self.repository or self.busy or not indices:
+            return
+        index = indices[0]
+        if not 0 <= index < len(self.history_entries):
             return
         entry = self.history_entries[index]
         if _column is self.remark_column:
@@ -9889,6 +9997,11 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
                 result_callback=lambda snapshot: self._background_remark_ready(repository, snapshot),
                 error_callback=lambda error: self._remark_operation_failed(repository, error),
             )
+            return
+        if _column in self.history_compare_columns:
+            self.on_compare_selected(None)
+            return
+        if _column not in (None, self.version_column):
             return
         try:
             details = self.repository.commit_details(entry.reference)

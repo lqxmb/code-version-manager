@@ -576,6 +576,54 @@ class GitRepositoryTest(unittest.TestCase):
             [call.args[0] for call in materialize.call_args_list],
         )
 
+    def test_compare_tools_show_version_titles_and_keep_snapshot_contents(self):
+        beta = MODULE.version_tag_name("功能/camera", "v0.0.1-beta.0.0.1")
+        self.git("tag", beta)
+        (self.path / "robot.txt").write_text("working changes\n", encoding="utf-8")
+        original_run = subprocess.run
+        for tool in ("bcompare", "meld", "kdiff3"):
+            for right, branch in ((beta, "main"), (None, "main"), (None, None)):
+                with self.subTest(tool=tool, right=right, branch=branch):
+                    calls = []
+
+                    def run_command(command, **kwargs):
+                        if command[0] == "git":
+                            return original_run(command, **kwargs)
+                        calls.append(command)
+                        left_path, right_path = map(Path, command[-2:])
+                        self.assertEqual("left_v0.0.1", left_path.name)
+                        self.assertEqual("one\n", (left_path / "robot.txt").read_text())
+                        if right:
+                            self.assertEqual("right_camera_v0.0.1-beta.0.0.1", right_path.name)
+                            self.assertEqual(left_path.parent, right_path.parent)
+                            self.assertEqual("one\n", (right_path / "robot.txt").read_text())
+                        else:
+                            self.assertEqual(self.path, right_path)
+                            self.assertEqual("working changes\n", (right_path / "robot.txt").read_text())
+                        return subprocess.CompletedProcess(command, 0, "", "")
+
+                    with mock.patch.object(self.repository, "compare_tool", return_value=tool), \
+                            mock.patch.object(self.repository, "current_branch", return_value=branch), \
+                            mock.patch.object(MODULE.shutil, "which", return_value="/fake/compare"), \
+                            mock.patch.object(MODULE, "prepare_bcompare_config", return_value=self.path / "config"), \
+                            mock.patch.object(MODULE.subprocess, "run", side_effect=run_command):
+                        self.repository.compare("refs/tags/v0.0.1", right)
+                    self.assertEqual(1, len(calls))
+                    command = calls[0]
+                    left_title = "v0.0.1（历史版本）"
+                    right_title = "功能/camera/v0.0.1-beta.0.0.1（历史版本）" if right else \
+                        ("当前工作区 · main" if branch else "当前工作区（游离 HEAD）")
+                    if tool == "bcompare":
+                        self.assertIn("-lefttitle=" + left_title, command)
+                        self.assertIn("-righttitle=" + right_title, command)
+                        self.assertIn("-readonly" if right else "-leftreadonly", command)
+                    elif tool == "meld":
+                        self.assertEqual(["--label", left_title, "--label", right_title], command[1:-2])
+                    else:
+                        self.assertEqual(["--L1", left_title, "--L2", right_title], command[1:-2])
+                    self.assertFalse(Path(command[-2]).parent.exists())
+        self.assertEqual("working changes\n", (self.path / "robot.txt").read_text())
+
     def test_compare_requires_beyond_compare_before_loading_config(self):
         with mock.patch.object(MODULE.shutil, "which", return_value=None), \
              mock.patch.object(MODULE, "prepare_bcompare_config") as prepare_config:

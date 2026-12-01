@@ -158,7 +158,51 @@ class ArchiveRobustnessTest(WorkspaceFixture):
             self.repo.compare('feature/a', 'feature_a')
         first, second = [call.args[1] for call in materialize.call_args_list]
         self.assertNotEqual(first, second)
-        self.assertEqual(('left', 'right'), (first.name, second.name))
+        self.assertEqual(('left_feature_a', 'right_feature_a'), (first.name, second.name))
+
+    def test_comparison_names_are_bounded_and_titles_keep_original_references(self):
+        for left, right, expected in (
+                ('发布版本', '其他版本', ('left_version', 'right_version')),
+                ('a' * 160 + 'left', 'a' * 160 + 'right', ('left_' + 'a' * 120, 'right_' + 'a' * 120)),
+                ('deadbeef', 'feature/foo', ('left_deadbeef', 'right_feature_foo')),
+                ('../release', '../release', ('left_release', 'right_release'))):
+            with self.subTest(left=left, right=right), \
+                    mock.patch.object(self.repo, 'compare_tool', return_value='bcompare'), \
+                    mock.patch.object(MODULE.shutil, 'which', return_value='/fake/bcompare'), \
+                    mock.patch.object(self.repo, 'materialize') as materialize, \
+                    mock.patch.object(MODULE, 'prepare_bcompare_config', return_value=self.root / 'config'), \
+                    mock.patch.object(MODULE.subprocess, 'run',
+                                      return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+                self.repo.compare(left, right)
+                first, second = [call.args[1] for call in materialize.call_args_list]
+                self.assertEqual(expected, (first.name, second.name))
+                self.assertEqual(first.parent, second.parent)
+                self.assertNotEqual(first, second)
+                self.assertTrue(first.name.isascii() and second.name.isascii())
+                self.assertIn('-lefttitle=' + left + '（历史版本）', run.call_args.args[0])
+                self.assertIn('-righttitle=' + right + '（历史版本）', run.call_args.args[0])
+            self.assertFalse(first.parent.exists())
+
+    def test_named_comparison_directories_are_cleaned_after_failure(self):
+        for phase in ('materialize', 'tool'):
+            with self.subTest(phase=phase):
+                directories = []
+
+                def materialize(reference, destination):
+                    destination.mkdir()
+                    directories.append(destination)
+                    if phase == 'materialize':
+                        raise MODULE.GitError('snapshot failed')
+
+                with mock.patch.object(self.repo, 'compare_tool', return_value='meld'), \
+                        mock.patch.object(MODULE.shutil, 'which', return_value='/fake/meld'), \
+                        mock.patch.object(self.repo, 'materialize', side_effect=materialize), \
+                        mock.patch.object(MODULE.subprocess, 'run',
+                                          return_value=subprocess.CompletedProcess([], 2, '', 'tool failed')), \
+                        self.assertRaisesRegex(MODULE.GitError, 'snapshot failed|tool failed'):
+                    self.repo.compare('v1.0.0', 'v1.0.0')
+                self.assertTrue(directories)
+                self.assertTrue(all(not directory.parent.exists() for directory in directories))
 
     def test_malicious_tar_members_are_rejected_without_writing_outside(self):
         for name, kind in (('../escape', tarfile.REGTYPE), ('/escape', tarfile.REGTYPE),
