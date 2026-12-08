@@ -9923,7 +9923,12 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
     def on_view_changelog(self, _button) -> None:
         if not self.repository or self.busy:
             return
-        content = self.repository.changelog_text()
+        all_versions = self.history_scope_combo.get_active_id() == "all"
+        try:
+            content = self.repository.changelog_text(current_branch_only=not all_versions)
+        except GitError as error:
+            self.show_error(str(error))
+            return
         dialog = Gtk.Dialog(title="版本管理 CHANGELOG", transient_for=self, modal=True,
                             destroy_with_parent=True, use_header_bar=False)
         download = self._command_button("下载 CHANGELOG", "document-save-symbolic", self.on_download_changelog)

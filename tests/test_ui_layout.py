@@ -319,6 +319,149 @@ class WindowLayoutTest(unittest.TestCase):
             self.window.on_view_changelog(self.window.changelog_button)
         self.assertIsNone(self.window.changelog_download_button)
 
+    def test_changelog_viewer_follows_branch_scope_and_matches_download(self):
+        workspace = self.path / "workspace"
+        workspace.mkdir()
+        (workspace / "source.txt").write_text("base\n")
+        repository = MODULE.initialize_repository(workspace, "v1.0.0", "base", ["source.txt"])
+        repository.create_branch("feature/camera", "v1.0.0")
+        repository.save_version("feature/camera/v1.0.0-beta.0.0.1", "camera only", ["source.txt"])
+        repository.switch_branch("main")
+        repository.save_version("v1.1.0", "main progress", ["source.txt"])
+        repository.create_branch("other", "v1.1.0")
+        repository.save_version("other/v1.1.0-beta.0.0.1", "other only", ["source.txt"])
+        repository.switch_branch("main")
+        repository.save_version("v1.2.0", "later main", ["source.txt"])
+        self.window.repository = repository
+        destination = self.path / "download.rst"
+        chooser = mock.Mock()
+        chooser.run.return_value = MODULE.Gtk.ResponseType.OK
+        chooser.get_filename.return_value = str(destination)
+        all_changes = {"base", "camera only", "main progress", "other only", "later main"}
+        branch_changes = {
+            "main": {"base", "main progress", "later main"},
+            "feature/camera": {"base", "camera only"},
+            "other": {"base", "main progress", "other only"},
+        }
+
+        def run(dialog):
+            view = dialog.get_content_area().get_children()[0].get_child()
+            self.assertFalse(view.get_editable())
+            buffer = view.get_buffer()
+            text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
+            for change in all_changes:
+                self.assertEqual(change in expected_changes, f"* {change}\n" in text)
+            self.window.changelog_download_button.clicked()
+            self.assertEqual(text, destination.read_text())
+            self.assertTrue(dialog.get_visible())
+            return MODULE.Gtk.ResponseType.CLOSE
+
+        with mock.patch.object(self.window, "refresh"), \
+                mock.patch.object(self.window, "run_background",
+                                  side_effect=lambda _busy, operation, _success: operation()), \
+                mock.patch.object(MODULE.Gtk, "FileChooserDialog", return_value=chooser), \
+                mock.patch.object(MODULE.Gtk.Dialog, "run", new=run):
+            for branch in ("feature/camera", "main", "other", "feature/camera"):
+                repository.switch_branch(branch)
+                paths = [workspace / name for name in MODULE.WORKSPACE_GENERATED_FILES]
+                paths.extend([repository.metadata_path / MODULE.MANAGER_CHANGELOG,
+                              repository._git_path("index")])
+                before = {path: path.read_bytes() for path in paths}
+                refs = repository._local_refs()
+                for scope in ("current", "all"):
+                    with self.subTest(branch=branch, scope=scope):
+                        self.window.history_scope_combo.set_active_id(scope)
+                        expected_changes = all_changes if scope == "all" else branch_changes[branch]
+                        self.window.on_view_changelog(self.window.changelog_button)
+                        self.assertIsNone(self.window.changelog_download_button)
+                        self.assertEqual(before, {path: path.read_bytes() for path in paths})
+                        self.assertEqual(refs, repository._local_refs())
+
+    def test_changelog_viewer_includes_versions_beyond_history_limit_and_selection(self):
+        workspace = self.path / "workspace"
+        workspace.mkdir()
+        (workspace / "source.txt").write_text("base\n")
+        repository = MODULE.initialize_repository(workspace, "v1.0.0", "base", ["source.txt"])
+        commit = repository.run(["rev-parse", "HEAD"]).strip()
+        repository.run(["update-ref", "--stdin"], input="".join(
+            f"create refs/tags/v0.0.{index} {commit}\n" for index in range(500)
+        ))
+        self.window.repository = repository
+        self.window.history_entries = repository.history()
+        self.window.history_store.clear()
+        for entry in self.window.history_entries:
+            self.window.history_store.append([
+                entry.tags[0], entry.date, entry.subject, entry.short_commit, entry.commit, entry.remark,
+            ])
+        self.assertEqual(500, len(self.window.history_entries))
+        self.assertNotIn("v0.0.0", [entry.reference for entry in self.window.history_entries])
+
+        def run(dialog):
+            buffer = dialog.get_content_area().get_children()[0].get_child().get_buffer()
+            text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
+            self.assertEqual(501, text.count(" ("))
+            self.assertIn("0.0.0 (", text)
+            return MODULE.Gtk.ResponseType.CLOSE
+
+        with mock.patch.object(self.window, "refresh"), \
+                mock.patch.object(MODULE.Gtk.Dialog, "run", new=run):
+            for scope, selected in (("current", ()), ("all", (0,)), ("current", (0, 1))):
+                with self.subTest(scope=scope, selected=selected):
+                    self.selection.unselect_all()
+                    self.select(*selected)
+                    self.window.history_scope_combo.set_active_id(scope)
+                    self.window.on_view_changelog(self.window.changelog_button)
+
+    def test_changelog_viewer_without_versions(self):
+        workspace = self.path / "workspace"
+        workspace.mkdir()
+        (workspace / "source.txt").write_text("base\n")
+        repository = MODULE.initialize_repository(workspace, "v1.0.0", "base", ["source.txt"])
+        repository.run(["tag", "-d", "v1.0.0"])
+        self.window.repository = repository
+
+        def run(dialog):
+            buffer = dialog.get_content_area().get_children()[0].get_child().get_buffer()
+            self.assertIn("尚无版本", buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True))
+            return MODULE.Gtk.ResponseType.CLOSE
+
+        with mock.patch.object(self.window, "refresh"), \
+                mock.patch.object(MODULE.Gtk.Dialog, "run", new=run):
+            for scope in ("current", "all"):
+                with self.subTest(scope=scope):
+                    self.window.history_scope_combo.set_active_id(scope)
+                    self.window.on_view_changelog(self.window.changelog_button)
+
+    def test_changelog_viewer_reports_read_error_without_opening_or_falling_back(self):
+        message = "无法读取版本历史，请先获取完整历史。"
+        self.window.repository.changelog_text.side_effect = MODULE.GitError(message)
+        with mock.patch.object(self.window, "refresh"), \
+                mock.patch.object(self.window, "show_error") as show_error, \
+                mock.patch.object(MODULE.Gtk, "Dialog") as dialog:
+            for scope in ("current", "all"):
+                with self.subTest(scope=scope):
+                    self.window.repository.changelog_text.reset_mock()
+                    show_error.reset_mock()
+                    self.window.history_scope_combo.set_active_id(scope)
+                    self.window.on_view_changelog(self.window.changelog_button)
+                    self.window.repository.changelog_text.assert_called_once_with(
+                        current_branch_only=scope == "current",
+                    )
+                    show_error.assert_called_once_with(message)
+                    dialog.assert_not_called()
+                    self.assertIsNone(self.window.changelog_download_button)
+
+    def test_changelog_viewer_ignores_busy_or_missing_repository(self):
+        repository = self.window.repository
+        with mock.patch.object(MODULE.Gtk, "Dialog") as dialog:
+            self.window.busy = True
+            self.window.on_view_changelog(self.window.changelog_button)
+            self.window.busy = False
+            self.window.repository = None
+            self.window.on_view_changelog(self.window.changelog_button)
+        repository.changelog_text.assert_not_called()
+        dialog.assert_not_called()
+
     def test_cancel_changelog_download_keeps_viewer_open_and_uses_it_as_parent(self):
         self.window.repository.path = self.path
         self.window.repository.changelog_text.return_value = "version history"
