@@ -354,6 +354,7 @@ class RecoveryCleanupUITest(unittest.TestCase):
 
     def test_background_failure_uses_main_thread_error_callback_and_disables_button(self):
         window = mock.Mock(busy=False, branch_generation=7, background_generation=0, background_alive=True)
+        window._application_installing.return_value = False
         error_callback = mock.Mock()
         operation = mock.Mock(side_effect=MODULE.GitError("cleanup failed"))
         with mock.patch.object(MODULE.GLib, "timeout_add_seconds", return_value=42), \

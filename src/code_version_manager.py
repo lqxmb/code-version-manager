@@ -140,6 +140,10 @@ class GitError(RuntimeError):
     pass
 
 
+class NotGitRepositoryError(GitError):
+    """An existing directory has no enclosing Git worktree."""
+
+
 class RemoteTimeoutError(GitError):
     """The remote result is unknown; callers choose how to handle local work."""
 
@@ -2395,7 +2399,7 @@ class GitRepository:
             raise GitError("所选目录不是 Git 工作区。")
         top_output = self.run(["rev-parse", "--show-toplevel"], check=False).strip()
         if not top_output:
-            raise GitError("所选目录不是 Git 工作区。")
+            raise NotGitRepositoryError("所选目录不是 Git 工作区。")
         top = Path(top_output).resolve()
         if top != self.path:
             raise GitError("所选目录没有独立的 Git 工作区。")
@@ -6732,7 +6736,9 @@ class _HistoryClickSnapshot:
 
 
 class VersionManagerWindow(Gtk.ApplicationWindow):
-    def __init__(self, application: Gtk.Application, initial_path: Path):
+    _style_providers: Dict[Gdk.Screen, Gtk.CssProvider] = {}
+
+    def __init__(self, application: Gtk.Application, initial_path: Optional[Path] = None):
         super().__init__(application=application, title=APP_NAME)
         self.get_style_context().add_class("version-manager-app")
         self.window_settings_path = settings_file_path()
@@ -6743,7 +6749,9 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         self.set_default_size(width, height)
         self.set_icon_name("code-version-manager")
         self.repository: Optional[GitRepository] = None
-        self.workspace_path = initial_path.expanduser().resolve()
+        self.workspace_path: Optional[Path] = initial_path.expanduser().resolve() if initial_path else None
+        self.workspace_common_directory: Optional[Path] = None
+        self.workspace_loaded = False
         self.history_entries: List[HistoryEntry] = []
         self.history_selection_order: List[int] = []
         self.history_click: Optional[_HistoryClickSnapshot] = None
@@ -6782,7 +6790,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         self.help_dialog: Optional[Gtk.Dialog] = None
         self.update_timer: Optional[int] = None
         self.connect("map", self._schedule_application_update)
-        self.connect("delete-event", lambda *_args: self.busy or self.update_installing or bool(
+        self.connect("delete-event", lambda *_args: self.busy or self._application_installing() or self.update_installing or bool(
             self.software_release_dialog is not None and self.software_release_dialog.busy))
         self.connect("destroy", self._destroy_application_updates)
         self.connect("destroy", lambda _window: self._invalidate_requests())
@@ -6794,7 +6802,12 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         self._install_workspace_drop_target()
         self._build_content()
         self._apply_style()
-        self.load_workspace(initial_path)
+        if initial_path is not None:
+            self.load_workspace(initial_path)
+            if self.workspace_path is None:
+                self.refresh(check_remote=False)
+        else:
+            self.refresh(check_remote=False)
         if self.window_maximized:
             self.maximize()
 
@@ -6885,6 +6898,11 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
 
         self.workspace_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.workspace_bar.get_style_context().add_class("workspace-bar")
+        self.new_window_button = self._command_button(
+            "新建窗口", "window-new-symbolic", self.on_new_window
+        )
+        self.new_window_button.set_tooltip_text("新建窗口（Ctrl+Shift+N）")
+        self.workspace_bar.pack_start(self.new_window_button, False, False, 0)
         open_button = self._command_button(
             "打开工作空间", "folder-open-symbolic", self.on_open_workspace
         )
@@ -6979,7 +6997,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             context.remove_class(name)
         if level in ("warning", "error"):
             context.add_class(level)
-        if record and message:
+        if record and message and self.workspace_path is not None:
             entries = self.operation_logs.setdefault(self.workspace_path, [])
             entry = OperationLogEntry(time.time(), summary, message, level)
             entries.append(entry)
@@ -6993,6 +7011,8 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
                     self._append_operation_log_entry(entry)
 
     def on_operation_log(self, _button) -> None:
+        if self.workspace_path is None:
+            return
         if self.log_window is None:
             window = Gtk.Window(title="操作日志", transient_for=self)
             window.set_default_size(940, 660)
@@ -7467,6 +7487,9 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         return scroll
 
     def _apply_style(self) -> None:
+        screen = self.get_screen()
+        if screen in self._style_providers:
+            return
         css = b"""
         window.version-manager-app { background-color: #f3f6f8; color: #24313b; }
         headerbar.app-header, headerbar.app-header:backdrop {
@@ -7625,29 +7648,68 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         provider = Gtk.CssProvider()
         provider.load_from_data(css)
         Gtk.StyleContext.add_provider_for_screen(
-            self.get_screen(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
+        self._style_providers[screen] = provider
 
-    def load_workspace(self, path: Path) -> None:
-        resolved = path.expanduser().resolve()
+    def on_new_window(self, _button) -> None:
+        application = self.get_application()
+        if isinstance(application, VersionManagerApplication):
+            application.activate_action("new-window", None)
+
+    def _application_installing(self) -> bool:
+        application = self.get_application()
+        return isinstance(application, VersionManagerApplication) and application.installing
+
+    def load_workspace(self, path: Path) -> bool:
+        if self.busy or self._application_installing():
+            return False
+        if not self.workspace_loaded:
+            self.workspace_path = None
+        try:
+            resolved = path.expanduser().resolve()
+        except (OSError, RuntimeError) as error:
+            self.show_error(str(error))
+            return False
         if not resolved.is_dir():
             self.show_error("所选工作空间不存在。")
-            return
+            return False
+        try:
+            repository = GitRepository(resolved)
+            common = (resolved / repository.run(["rev-parse", "--git-common-dir"]).strip()).resolve()
+        except NotGitRepositoryError:
+            repository, common = None, None
+            if (resolved / ".git").exists() or (resolved / ".git").is_symlink():
+                self.show_error("所选目录的 Git 元数据无效，请先修复后再打开。")
+                return False
+        except (GitError, OSError) as error:
+            self.show_error(str(error))
+            return False
+        application = self.get_application()
+        if isinstance(application, VersionManagerApplication):
+            try:
+                owner = application.find_workspace_window(resolved, common, exclude=self)
+            except (GitError, OSError) as error:
+                self.show_error(str(error))
+                return False
+            if owner is not None:
+                owner.present()
+                if owner.workspace_path != resolved:
+                    self.show_error("同一 Git 仓库的另一个工作树已在窗口中打开，请先关闭该窗口。")
+                    owner.present()
+                    return False
+                return True
         self.history_click = None
         self.background_generation += 1
-        if self.busy:
-            self._end_background()
         self.workspace_path = resolved
+        self.workspace_common_directory = common
+        self.workspace_loaded = True
+        self.repository = repository
         self.remote_sync_error = None
         self.branch_generation += 1
         self.remote_branch_choices = []
         self.remote_branch_url = ""
         self._invalidate_remote_status()
-        try:
-            self.repository = GitRepository(resolved)
-            self.workspace_path = self.repository.path
-        except GitError:
-            self.repository = None
         self.updating_history_scope = True
         self.history_scope_combo.set_active_id("current")
         self.updating_history_scope = False
@@ -7664,6 +7726,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
 
         if history_error:
             self.show_error(history_error)
+        return True
 
     def _invalidate_requests(self) -> None:
         self.history_click = None
@@ -7989,6 +8052,15 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             self.refresh(update_remote=False)
 
     def refresh(self, check_remote: bool = True, update_remote: bool = True) -> None:
+        has_workspace = self.workspace_path is not None
+        title = f"{APP_NAME} · {self.workspace_path.name if has_workspace else '新窗口'}"
+        self.set_title(title)
+        self.header.props.title = title
+        self.workspace_name_label.set_text(self.workspace_path.name if has_workspace else "未打开工作空间")
+        self.workspace_name_label.set_tooltip_text(str(self.workspace_path) if has_workspace else "打开或选择最近工作空间")
+        for widget in (self.git_account_button, self.advanced_button, self.log_button,
+                       self.main_actions, self.toolbar, self.notebook):
+            widget.set_sensitive(has_workspace and not self._application_installing())
         self._refresh_recovery_cleanup_button()
         self.history_click = None
         self.history_selection_order = []
@@ -7998,11 +8070,12 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             self.history_entries = []
             self.history_store.clear()
             self.change_store.clear()
-            self.info_mode = "unversioned"
+            self.info_mode = "unversioned" if has_workspace else "empty"
             self.info_label.set_markup(
-                "<b>该工作空间还没有版本</b>  启用后可选择文件并保存第一个版本。"
+                "<b>该工作空间还没有版本</b>  启用后可选择文件并保存第一个版本。" if has_workspace else
+                "<b>欢迎使用工作空间版本管理</b>  打开文件夹，或从“最近工作空间”选择目录。"
             )
-            self.info_action_button.set_label("启用版本管理")
+            self.info_action_button.set_label("启用版本管理" if has_workspace else "打开工作空间")
             self.info_bar.show_all()
             self.save_button.set_sensitive(False)
             self._invalidate_remote_status()
@@ -8012,10 +8085,10 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             self.edit_message_button.set_sensitive(False)
             self.delete_button.set_sensitive(False)
             self.changelog_button.set_sensitive(False)
-            self.repo_label.set_text(f"{self.workspace_path}  ·  未启用版本管理")
-            self.repo_label.set_tooltip_text(str(self.workspace_path))
+            self.repo_label.set_text(f"{self.workspace_path}  ·  未启用版本管理" if has_workspace else "未打开工作空间")
+            self.repo_label.set_tooltip_text(str(self.workspace_path) if has_workspace else "")
             self.storage_label.set_text("版本存储 0 B")
-            self._set_operation_status("尚无版本", record=False)
+            self._set_operation_status("尚无版本" if has_workspace else "请选择工作空间", record=False)
             self._update_history_actions()
             return
         try:
@@ -8221,13 +8294,15 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         return entries
 
     def on_open_workspace(self, _button) -> None:
+        if self.busy or self._application_installing():
+            return
         dialog = Gtk.FileChooserDialog(
             title="选择工作空间",
             parent=self,
             action=Gtk.FileChooserAction.SELECT_FOLDER,
         )
         dialog.add_buttons("取消", Gtk.ResponseType.CANCEL, "打开", Gtk.ResponseType.OK)
-        dialog.set_current_folder(str(self.workspace_path))
+        dialog.set_current_folder(str(self.workspace_path or Path.home()))
         response = dialog.run()
         filename = dialog.get_filename()
         dialog.destroy()
@@ -8238,7 +8313,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         accepted = False
         try:
             uris = list(selection.get_uris() or []) if selection is not None else []
-            if self.busy:
+            if self.busy or self._application_installing():
                 raise GitError("操作进行中，暂时不能切换工作空间。")
             if len(uris) != 1:
                 raise GitError("一次只能拖入一个工作空间文件夹。")
@@ -8248,8 +8323,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             path = dropped.get_path()
             if not path or not Path(path).is_dir():
                 raise GitError("拖入的路径不是有效文件夹。")
-            self.load_workspace(Path(path))
-            accepted = True
+            accepted = bool(self.load_workspace(Path(path)))
         except (GitError, OSError, GLib.Error, TypeError) as error:
             self.show_error(str(error))
         finally:
@@ -8354,6 +8428,8 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             self.on_check_application_update(None)
 
     def on_publish_software(self, _item) -> None:
+        if self.workspace_path is None or self._application_installing():
+            return
         if self.software_release_dialog is None:
             self.software_release_dialog = SoftwareReleaseDialog(self)
             self.software_release_dialog.connect("destroy", lambda *_args: setattr(self, "software_release_dialog", None))
@@ -8362,12 +8438,21 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
 
     def _schedule_application_update(self, _window) -> None:
         # map can occur again after minimizing; schedule once per application.
+        application = self.get_application()
+        if isinstance(application, VersionManagerApplication):
+            if application.automatic_update_finished or application.automatic_update_window is not None:
+                return
+            application.automatic_update_window = self
         if not getattr(self, "update_scheduled", False):
             self.update_scheduled = True
             self.update_timer = GLib.timeout_add_seconds(5, self._automatic_application_update)
 
     def _automatic_application_update(self) -> bool:
         self.update_timer = None
+        application = self.get_application()
+        if isinstance(application, VersionManagerApplication):
+            application.automatic_update_window = None
+            application.automatic_update_finished = True
         if self.update_alive and application_update_due():
             self._check_application_update(False)
         return False
@@ -8380,8 +8465,26 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             self.update_timer = None
         if self.update_dialog is not None:
             self.update_dialog.destroy()
+        application = self.get_application()
+        if isinstance(application, VersionManagerApplication) and application.automatic_update_window is self:
+            application.automatic_update_window = None
+            for window in application.main_windows():
+                if window is not self:
+                    window._schedule_application_update(window)
+                    break
+
+    def _update_target(self) -> Optional["VersionManagerWindow"]:
+        application = self.get_application()
+        if isinstance(application, VersionManagerApplication):
+            return application.claim_update_window(self)
+        return self
 
     def _application_update_worker(self, operation, callback) -> None:
+        application = self.get_application()
+        coordinated = isinstance(application, VersionManagerApplication)
+        if coordinated:
+            application.update_workers += 1
+
         def worker() -> None:
             try:
                 result, error = operation(), ""
@@ -8390,6 +8493,8 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             GLib.idle_add(deliver, result, error)
 
         def deliver(result, error) -> bool:
+            if coordinated:
+                application.update_workers -= 1
             if self.update_alive:
                 callback(result, error)
             return False
@@ -8397,12 +8502,22 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         threading.Thread(target=worker, daemon=not self.update_installing).start()
 
     def on_check_application_update(self, _button) -> None:
+        target = self._update_target()
+        if target is not self:
+            if target is not None:
+                target.on_check_application_update(None)
+            return
         if self.update_downloading or self.update_installing:
             self.on_application_update_details(None)
             return
         self._check_application_update(True)
 
     def _check_application_update(self, manual: bool) -> None:
+        target = self._update_target()
+        if target is not self:
+            if target is not None:
+                target._check_application_update(manual)
+            return
         if not self.update_alive or self.update_downloading or self.update_installing:
             return
         self.update_manual_check = self.update_manual_check or manual
@@ -8465,6 +8580,9 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         self.update_notice.set_visible(newer)
         if newer:
             self.update_notice.set_tooltip_text(f"软件 {release.version} 已发布，点击查看并下载")
+        application = self.get_application()
+        if isinstance(application, VersionManagerApplication):
+            application.sync_update_notices()
         if manual or self.update_dialog is not None:
             self.on_application_update_details(None)
             if release is None:
@@ -8478,6 +8596,11 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
                 self.update_description.set_text(self.update_description.get_text() + "\n" + save_error)
 
     def on_application_update_details(self, _button) -> None:
+        target = self._update_target()
+        if target is not self:
+            if target is not None:
+                target.on_application_update_details(None)
+            return
         if self.update_dialog is not None:
             self.update_dialog.present()
             self._refresh_application_update_dialog()
@@ -8603,7 +8726,10 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
                 return
             application = self.get_application()
             if application is not None:
-                self._flush_window_settings(self)
+                if isinstance(application, VersionManagerApplication):
+                    application.prepare_restart()
+                else:
+                    self._flush_window_settings(self)
                 application.restart_requested = True
                 application.quit()
         elif response == UPDATE_CANCEL_RESPONSE or self.update_downloading:
@@ -8627,6 +8753,16 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             self._show_application_update_error(error)
 
     def _assert_application_install_idle(self) -> None:
+        application = self.get_application()
+        windows = application.main_windows() if isinstance(application, VersionManagerApplication) else [self]
+        if self._application_installing():
+            raise GitError("正在安装软件更新，请等待安装完成。")
+        for window in windows:
+            window._assert_window_install_idle()
+
+    def _assert_window_install_idle(self) -> None:
+        if self.update_checking or self.update_downloading:
+            raise GitError("软件更新检查或下载尚未结束，请等待或取消后重试。")
         if self.software_release_dialog is not None and self.software_release_dialog.busy:
             raise GitError("软件发布操作尚未结束，请等待或取消后再安装更新或重启。")
         if self.busy or self.remote_checks_running:
@@ -8635,6 +8771,11 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             raise GitError("请先完成或取消手动合并，再安装更新或重启软件。已下载升级包会保留。")
 
     def _install_downloaded_application_update(self) -> None:
+        target = self._update_target()
+        if target is not self:
+            if target is not None:
+                target.on_application_update_details(None)
+            return
         if self.downloaded_update is None or not installed_application():
             return
         try:
@@ -8657,6 +8798,9 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             self.update_description.set_text(str(error))
             return
         self.update_installing = True
+        application = self.get_application()
+        if isinstance(application, VersionManagerApplication):
+            application.set_installing(True)
         self.busy = True
         self.branch_generation += 1
         self._invalidate_remote_status()
@@ -8671,6 +8815,9 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
 
     def _application_update_installed(self, result, error: str) -> None:
         self.update_installing = False
+        application = self.get_application()
+        if isinstance(application, VersionManagerApplication):
+            application.set_installing(False)
         self._end_background()
         self.refresh(check_remote=False, update_remote=False)
         self.update_installed = not bool(error)
@@ -8861,6 +9008,8 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         dialog.destroy()
 
     def on_git_account(self, _button) -> None:
+        if self.workspace_path is None or self._application_installing():
+            return
         repository = self.repository
         dialog = Gtk.Dialog(title="Git 账号与远程仓库", transient_for=self, modal=True)
         dialog.add_buttons(
@@ -9533,6 +9682,9 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
     def on_return_main(self, _bar, response) -> None:
         if response != Gtk.ResponseType.OK:
             return
+        if self.info_mode == "empty":
+            self.on_open_workspace(None)
+            return
         if self.info_mode == "unversioned":
             self.on_enable_versioning()
             return
@@ -9597,6 +9749,8 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         )
 
     def on_enable_versioning(self) -> None:
+        if self.workspace_path is None or self._application_installing():
+            return
         try:
             prepare_workspace_release_files(self.workspace_path)
         except (GitError, OSError) as error:
@@ -10186,7 +10340,7 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         show_result: bool = False, remote_sync: bool = False,
         merge_preview: bool = False, result_callback=None, error_callback=None,
     ) -> None:
-        if self.busy:
+        if self.busy or self._application_installing():
             return
         self.busy = True
         self.branch_generation += 1
@@ -10352,14 +10506,105 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
 class VersionManagerApplication(Gtk.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.installing = False
+        self.update_owner: Optional[VersionManagerWindow] = None
+        self.update_workers = 0
+        self.automatic_update_window: Optional[VersionManagerWindow] = None
+        self.automatic_update_finished = False
+        self.installation_widgets: List[Tuple[Gtk.Widget, bool]] = []
+        action = Gio.SimpleAction.new("new-window", None)
+        action.connect("activate", lambda *_args: self.new_window())
+        self.add_action(action)
+        self.set_accels_for_action("app.new-window", ["<Primary><Shift>n"])
 
-    def do_activate(self) -> None:
-        window = self.props.active_window
-        if not window:
-            window = VersionManagerWindow(self, configured_repository())
+    def main_windows(self) -> List[VersionManagerWindow]:
+        return [window for window in self.get_windows()
+                if isinstance(window, VersionManagerWindow) and window.background_alive]
+
+    def find_workspace_window(
+        self, path: Path, common: Optional[Path], *, exclude=None,
+    ) -> Optional[VersionManagerWindow]:
+        for window in self.main_windows():
+            if window is exclude or window.workspace_path is None:
+                continue
+            if window.workspace_path == path:
+                return window
+            if common is not None:
+                other_common = window.workspace_common_directory
+                if other_common is None and window.repository is not None:
+                    other_common = (window.workspace_path / window.repository.run(
+                        ["rev-parse", "--git-common-dir"],
+                    ).strip()).resolve()
+                if common == other_common:
+                    return window
+        return None
+
+    def new_window(self, initial_path: Optional[Path] = None) -> Optional[VersionManagerWindow]:
+        if self.installing:
+            if self.update_owner is not None:
+                self.update_owner.on_application_update_details(None)
+            return None
+        window = VersionManagerWindow(self, initial_path)
         window.show_all()
         window.refresh()
+        self.sync_update_notices()
         window.present()
+        return window
+
+    def do_activate(self) -> None:
+        self.new_window(configured_repository() if not self.main_windows() else None)
+
+    def claim_update_window(self, window: VersionManagerWindow) -> Optional[VersionManagerWindow]:
+        if not window.update_alive:
+            return None
+        owner = self.update_owner
+        if owner is not None and owner.update_alive:
+            return owner
+        if self.update_workers:
+            window._set_operation_status("正在结束已关闭窗口的软件更新任务，请稍后重试。", record=False)
+            return None
+        if owner is not None:
+            for name in ("update_release", "downloaded_update", "update_retry_until",
+                         "update_retry_warning", "update_installed"):
+                if hasattr(owner, name):
+                    setattr(window, name, getattr(owner, name))
+        self.update_owner = window
+        return window
+
+    def sync_update_notices(self) -> None:
+        owner = self.update_owner
+        if owner is None:
+            return
+        for window in self.main_windows():
+            window.update_notice.set_visible(owner.update_release is not None)
+            if owner.update_release is not None:
+                window.update_notice.set_tooltip_text(
+                    f"软件 {owner.update_release.version} 已发布，点击查看并下载",
+                )
+
+    def set_installing(self, installing: bool) -> None:
+        self.installing = installing
+        self.lookup_action("new-window").set_enabled(not installing)
+        if installing:
+            # Include existing transient dialogs, which have their own sensitivity.
+            update_dialog = self.update_owner.update_dialog if self.update_owner is not None else None
+            for window in Gtk.Window.list_toplevels():
+                parent = window
+                while parent is not None and not isinstance(parent, VersionManagerWindow):
+                    parent = parent.get_transient_for()
+                if parent in self.main_windows() and window is not update_dialog:
+                    self.installation_widgets.append((window, window.get_sensitive()))
+                    window.set_sensitive(False)
+        else:
+            for widget, sensitive in self.installation_widgets:
+                widget.set_sensitive(sensitive)
+            self.installation_widgets.clear()
+
+    def prepare_restart(self) -> None:
+        # Flush and destroy every window before main() replaces the old process.
+        for window in self.main_windows():
+            window._flush_window_settings(window)
+            window.destroy()
 
 
 def configured_repository() -> Path:

@@ -862,6 +862,7 @@ class WindowLayoutTest(unittest.TestCase):
         self.history_click(0, window.history_compare_columns[0], 1000)
         self.assertIsNotNone(window.history_click)
         repository = mock.Mock(path=self.path)
+        repository.run.return_value = str(self.path / ".git")
         with mock.patch.object(MODULE, "GitRepository", return_value=repository), \
                 mock.patch.object(window, "_save_repository_path"), \
                 mock.patch.object(window, "refresh"):
@@ -923,7 +924,7 @@ class WindowLayoutTest(unittest.TestCase):
         self.assertIsNot(first, window.log_window)
         other = self.path / "other"
         other.mkdir()
-        with mock.patch.object(MODULE, "GitRepository", side_effect=MODULE.GitError("not enabled")), \
+        with mock.patch.object(MODULE, "GitRepository", side_effect=MODULE.NotGitRepositoryError("not enabled")), \
                 mock.patch.object(window, "_save_repository_path"):
             window.load_workspace(other)
         self.assertEqual([], window.history_selection_order)

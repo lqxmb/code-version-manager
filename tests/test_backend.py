@@ -1704,6 +1704,7 @@ class WorkspaceReleaseFilesTest(unittest.TestCase):
 
     def test_enable_prepares_root_files_before_empty_workspace_check(self):
         window = mock.Mock()
+        window._application_installing.return_value = False
         window.workspace_path = self.path
         window.prompt_file_selection.return_value = None
 
@@ -2343,6 +2344,7 @@ class BackgroundProgressTest(unittest.TestCase):
             with self.subTest(result=result):
                 window = mock.Mock()
                 window.busy = False
+                window._application_installing.return_value = False
                 window.branch_generation = 0
                 window.background_generation = 0
                 window.background_alive = True
@@ -2362,6 +2364,7 @@ class BackgroundProgressTest(unittest.TestCase):
     def test_background_timer_updates_elapsed_time_and_is_removed_after_completion(self):
         window = mock.Mock()
         window.busy = False
+        window._application_installing.return_value = False
         window.branch_generation = 0
         window.background_generation = 0
         window.background_alive = True
@@ -2490,6 +2493,7 @@ class DownloadChangelogTest(unittest.TestCase):
         self.destination = self.root / "custom-history.rst"
         self.window = mock.Mock()
         self.window.busy = False
+        self.window._application_installing.return_value = False
         self.window.repository.path = self.workspace
         self.window.history_scope_combo.get_active_id.return_value = "current"
         self.window.repository.download_changelog.side_effect = (

@@ -31,19 +31,23 @@ code-version-manager
 
 安装后的用户文档位于 `/usr/share/doc/code-version-manager/`，其中 `HELP.md` 是应用操作帮助，`INSTALL.md` 是本安装指南。
 
+软件已运行时，再次启动会打开一个空白新窗口；也可使用“新建窗口”或 `Ctrl+Shift+N`。工作空间选择和多窗口说明见 [HELP.md](HELP.md#打开工作空间和主窗口)。
+
 ## 升级或重装
 
 从 0.4.9 开始，软件支持从发布者在构建时确定的公开 GitHub 仓库检查并下载升级包，默认仓库为 [lqxmb/code-version-manager](https://github.com/lqxmb/code-version-manager/releases)。安装包携带更新配置，安装并重启软件后生效。已有旧版本须先手动安装一次 0.4.9 或更新版本。联网升级的界面操作见 [HELP.md](HELP.md#软件更新)。升级包和同名 `.sha256` 文件来自同一次正式 Release；只有校验通过的包才能在软件内安装。管理员授权由系统 PolicyKit 提供，依赖 `policykit-1`；APT 负责安装及依赖处理。
 
 无法访问 GitHub 或离线时，可在其他联网电脑下载 deb 后拷贝过来，仍按下述方式安装。
 
-安装升级包之前先退出正在运行的版本管理器，然后执行：
+安装升级包之前先关闭版本管理器的全部窗口，然后执行：
 
 ```bash
 sudo apt install --reinstall ./dist/code-version-manager_$(cat VERSION)_all.deb
 ```
 
 升级不会删除受管理工作空间的 Git 历史和文件。若远程连接、分支或版本操作遇到问题，先点击应用“刷新”核对当前状态，再查看“帮助”和应用日志；不要因网络超时重复发布同一版本。
+
+软件内安装更新会检查并暂停全部窗口；点击“重启软件”关闭全部旧窗口后启动新版，仅按原有启动规则打开一个工作空间。
 
 ## 安装故障排查
 

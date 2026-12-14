@@ -14,6 +14,7 @@
 | `tests/test_version_deletion.py` | 末尾版本撤回、暂存保护、固定基线、确认快照、恢复及 GTK 删除回调测试 |
 | `tests/test_recovery_cleanup.py` | 恢复文件清理、stash 保护、文件安全、并发变化、失败报告及 GTK 清理回调测试 |
 | `tests/test_ui_layout.py` | 工具栏顺序、帮助菜单和内置阅读器、文档路径、最近两项选择、动态比较、独立日志、窗口尺寸记忆及忙碌状态回归 |
+| `tests/test_multi_window.py` | 多窗口启动、真实快捷键、工作空间去重、linked worktree 保护、任务隔离及全窗口更新协调 |
 | `tests/test_application_updates.py` | 软件发行检查、下载校验、取消、模拟授权安装与 GTK 更新流程 |
 | `tests/test_update_rate_limits.py` | 更新限流响应头、恢复时间、等待状态持久化及 GTK 重试保护 |
 | `tests/test_build_config.py` | 更新仓库构建配置、配置异常、下载来源限制及隔离 deb 打包验证 |
@@ -30,6 +31,12 @@
 | `data/`、`debian/`、`build_deb.sh` | 图标、启动器、Beyond Compare 配置、`workspace.gitignore` 默认工作区模板及 Debian 打包 |
 
 入口为 `main()`，应用 ID 为 `cn.local.CodeVersionManager`。安装启动器 `/usr/bin/code-version-manager` 加载 `/usr/lib/code-version-manager/code_version_manager.py`。启动工作空间依次读取 `CODE_VERSION_MANAGER_REPOSITORY`、GTK 用户配置 `code-version-manager/settings.ini`、`~/catkin_ws`。最近工作空间最多保存 10 个。GTK 初始化、窗口、对话框及主线程事件回调均位于同一源码文件；后端操作由 `GitRepository` 负责。标题栏唯一“帮助”菜单提供使用帮助、检查更新和关于；内置帮助优先读取 `/usr/share/doc/code-version-manager/HELP.md`，源码运行时回退到项目根目录 `HELP.md`。
+
+应用保留固定 ID 和唯一应用进程，承载多个独立 `VersionManagerWindow`。首次激活读取启动工作空间，已有主窗口时再次激活打开空白窗口；工具行“新建窗口”和 `app.new-window`（Ctrl+Shift+N）始终请求空白窗口。`workspace_path=None` 表示未打开工作空间，区别于目录已选但 `repository=None` 的未启用状态；空白窗口不得初始化仓库或生成文件。路径依赖入口须显式保护空值，不能回退到当前目录。窗口标题显示目录名，任务、代次、历史选择及日志按窗口隔离；关闭最后一个主窗口退出，不保存全部窗口会话。
+
+`load_workspace()` 在变更原窗口状态前校验目录和 Git 根，返回布尔值供拖放报告结果。规范化真实路径去重，已打开目录转到原窗口；共享同一 `--git-common-dir` 的 linked worktree 拒绝同时管理并定位已有窗口。加载目录时通过 `NotGitRepositoryError` 区分普通目录与无效 Git 根。窗口销毁或成功切换后解除占用，不引入持久锁文件。
+
+软件更新由应用保存唯一处理窗口和工作线程计数，其他窗口的入口转交处理窗口；处理窗口关闭后等待后台线程回调结束才可接管，并保留内存中的限流等待及下载结果。自动检查只安排一次，计时窗口关闭且尚未执行时转交存活窗口。安装和重启校验全部主窗口的后台任务、比较、软件发布及手动合并；安装期间禁用全部窗口与已有临时对话框，阻止新任务和新窗口。重启逐窗保存设置、销毁并失效回调后才退出主循环并 exec 新版。
 
 ## 文档职责与更新规则
 
@@ -99,7 +106,7 @@
 | origin、比较工具、同步超时、分支基线 | 当前仓库本地 Git 配置 | 通过现有后端入口读写；不是用户级默认值 |
 | 清单、内部 CHANGELOG、恢复资料、手动合并会话 | 实际 Git 目录下 `code-version-manager/` | 使用 `metadata_path` / `_git_path()`，不假定工作空间 `.git` 一定是目录 |
 | 工作空间 `VERSION`、`CHANGELOG.rst` | 工作树根目录，按当前分支重新生成 | 不进入新发布提交；版本 ZIP 另按所选标签生成；普通界面刷新不隐式写入 |
-| 操作日志 | 主窗口 `operation_logs` 内存，按工作空间路径分组 | 每组最多 200 条；关闭日志窗口保留，退出应用丢弃 |
+| 操作日志 | 各主窗口独立的 `operation_logs` 内存，按工作空间路径分组 | 每组最多 200 条；关闭日志窗口保留，关闭所属主窗口丢弃 |
 | 版本备注 | `refs/notes/code-version-manager/remarks/<完整规范版本标签>`，独立 Git notes 树 | 显式参与所属分支同步；不进入工作树或代码发布提交 |
 
 ## 版本备注
