@@ -5,6 +5,7 @@ import html
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -22,7 +23,8 @@ import zipfile
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote, urlencode, urlsplit
@@ -601,6 +603,35 @@ class UpdateCancelled(GitError):
     pass
 
 
+class ApplicationUpdateRateLimitError(GitError):
+    def __init__(self, retry_at: float):
+        self.retry_at = retry_at
+        super().__init__(application_update_retry_message(retry_at))
+
+
+def _application_update_retry_timestamp(value) -> float:
+    try:
+        timestamp = float(value)
+        if not math.isfinite(timestamp) or timestamp <= 0:
+            return 0
+        # Only accept timestamps that can also be displayed in the local timezone.
+        datetime.fromtimestamp(timestamp).astimezone()
+        return timestamp
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0
+
+
+def application_update_retry_until(config_file: Optional[Path] = None) -> float:
+    parser = _read_settings(config_file or settings_file_path())
+    return _application_update_retry_timestamp(parser.get("updates", "retry_until", fallback="0"))
+
+
+def application_update_retry_message(retry_at: float) -> str:
+    reset = datetime.fromtimestamp(retry_at).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z（UTC%z）")
+    minutes = max(0, math.ceil((retry_at - time.time()) / 60))
+    return f"GitHub API 已限流，预计于 {reset} 后可重试（本地时间，约需等待 {minutes} 分钟）。"
+
+
 def application_update_settings(config_file: Optional[Path] = None) -> Tuple[bool, float]:
     parser = _read_settings(config_file or settings_file_path())
     try:
@@ -618,7 +649,7 @@ def application_update_settings(config_file: Optional[Path] = None) -> Tuple[boo
 
 def save_application_update_settings(
     automatic: Optional[bool] = None, last_success: Optional[float] = None,
-    config_file: Optional[Path] = None,
+    config_file: Optional[Path] = None, retry_until: Optional[float] = None,
 ) -> None:
     config_file = config_file or settings_file_path()
     parser = _read_settings(config_file, strict=True)
@@ -628,12 +659,15 @@ def save_application_update_settings(
         parser.set("updates", "auto_check", "true" if automatic else "false")
     if last_success is not None:
         parser.set("updates", "last_success", str(last_success))
+    if retry_until is not None:
+        parser.set("updates", "retry_until", str(retry_until))
     _save_settings(parser, config_file)
 
 
 def application_update_due(now: Optional[float] = None) -> bool:
     automatic, last_success = application_update_settings()
-    return automatic and (time.time() if now is None else now) - last_success >= UPDATE_INTERVAL
+    now = time.time() if now is None else now
+    return automatic and now >= application_update_retry_until() and now - last_success >= UPDATE_INTERVAL
 
 
 def _validate_application_version(version: str) -> None:
@@ -687,6 +721,31 @@ def _open_update_url(url: str):
     return build_opener(_UpdateRedirectHandler()).open(request, timeout=UPDATE_TIMEOUT)
 
 
+def _application_update_rate_limit_retry_at(error: HTTPError) -> float:
+    headers = error.headers or {}
+    now = time.time()
+    candidates = []
+    if headers.get("X-RateLimit-Remaining", "").strip() == "0":
+        try:
+            candidates.append(int(headers.get("X-RateLimit-Reset", "")))
+        except (ValueError, TypeError):
+            pass
+    retry_after = headers.get("Retry-After", "").strip()
+    if retry_after:
+        try:
+            if re.fullmatch(r"[0-9]+", retry_after):
+                candidates.append(now + int(retry_after))
+            else:
+                reset = parsedate_to_datetime(retry_after)
+                if reset.tzinfo is None:
+                    reset = reset.replace(tzinfo=timezone.utc)
+                candidates.append(reset.timestamp())
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    deadlines = [_application_update_retry_timestamp(value) for value in candidates]
+    return max((deadline for deadline in deadlines if deadline > now), default=0)
+
+
 def check_application_update() -> Optional[ApplicationRelease]:
     if UPDATE_CONFIG_ERROR:
         raise GitError(UPDATE_CONFIG_ERROR)
@@ -730,6 +789,9 @@ def check_application_update() -> Optional[ApplicationRelease]:
         if error.code == 404:
             return None
         if error.code in (403, 429):
+            retry_at = _application_update_rate_limit_retry_at(error)
+            if retry_at:
+                raise ApplicationUpdateRateLimitError(retry_at) from error
             raise GitError("GitHub 拒绝检查请求或 API 已限流，请稍后重试。") from error
         raise GitError(f"检查软件更新失败：GitHub HTTP {error.code}。") from error
     except (URLError, OSError) as error:
@@ -6708,6 +6770,8 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         self.background_generation = 0
         self.update_checking = False
         self.update_manual_check = False
+        self.update_retry_until = application_update_retry_until()
+        self.update_retry_warning = ""
         self.update_downloading = False
         self.update_installing = False
         self.software_release_dialog: Optional[SoftwareReleaseDialog] = None
@@ -8346,13 +8410,21 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             if manual:
                 self.on_application_update_details(None)
             return
+        if self.update_retry_until > time.time():
+            self.update_manual_check = False
+            if manual:
+                self.on_application_update_details(None)
+            return
         self.update_checking = True
         if manual:
             self.on_application_update_details(None)
             self.update_description.set_text("正在检查 GitHub 正式发行版…")
 
         def operation():
-            release = check_application_update()
+            try:
+                release = check_application_update()
+            except ApplicationUpdateRateLimitError as exception:
+                return exception
             newer = release is not None and application_version_is_newer(release.version, APP_VERSION)
             return release, newer
 
@@ -8362,15 +8434,29 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
         self.update_checking = False
         manual = self.update_manual_check
         self.update_manual_check = False
+        if isinstance(result, ApplicationUpdateRateLimitError):
+            self.update_retry_until = result.retry_at
+            self.update_retry_warning = ""
+            try:
+                save_application_update_settings(retry_until=result.retry_at)
+            except (OSError, configparser.Error, GitError) as exception:
+                self.update_retry_warning = f"无法保存限流等待时间，本次运行仍将等待：{exception}"
+            if manual:
+                self.on_application_update_details(None)
+            elif self.update_dialog is not None:
+                self._refresh_application_update_dialog()
+            return
         if error:
             if manual:
                 self.on_application_update_details(None)
                 self._show_application_update_error(error)
             return
         release, newer = result
+        self.update_retry_until = 0
+        self.update_retry_warning = ""
         save_error = ""
         try:
-            save_application_update_settings(last_success=time.time())
+            save_application_update_settings(last_success=time.time(), retry_until=0)
         except (OSError, configparser.Error, GitError) as exception:
             save_error = f"检查已完成，但无法保存检查时间：{exception}"
         self.update_release = release if newer else None
@@ -8443,6 +8529,8 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             button.set_visible(visible)
             button.set_sensitive(sensitive)
         self.update_progress.set_visible(self.update_downloading)
+        if not release:
+            self.update_notes.get_buffer().set_text("")
         if release:
             self.update_description.set_text(f"当前软件：{APP_VERSION}    新版：{release.version}\n来源：{release.page_url}")
             self.update_notes.get_buffer().set_text(release.notes)
@@ -8460,6 +8548,14 @@ class VersionManagerWindow(Gtk.ApplicationWindow):
             self.update_description.set_text("正在请求系统授权并安装更新，请等待安装结束…")
         elif installed:
             self.update_description.set_text("软件更新已安装成功。点击“重启软件”，或稍后退出并重新启动。")
+        if not active and not installed and not self.update_checking and self.update_retry_until > time.time():
+            message = application_update_retry_message(self.update_retry_until)
+            if self.update_retry_warning:
+                message += "\n" + self.update_retry_warning
+            if ready:
+                self.update_description.set_text(self.update_description.get_text() + "\n" + message)
+            else:
+                self._show_application_update_error(message)
 
     def _show_application_update_error(self, error: str) -> None:
         if self.update_dialog is not None:

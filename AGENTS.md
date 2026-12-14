@@ -15,6 +15,7 @@
 | `tests/test_recovery_cleanup.py` | 恢复文件清理、stash 保护、文件安全、并发变化、失败报告及 GTK 清理回调测试 |
 | `tests/test_ui_layout.py` | 工具栏顺序、帮助菜单和内置阅读器、文档路径、最近两项选择、动态比较、独立日志、窗口尺寸记忆及忙碌状态回归 |
 | `tests/test_application_updates.py` | 软件发行检查、下载校验、取消、模拟授权安装与 GTK 更新流程 |
+| `tests/test_update_rate_limits.py` | 更新限流响应头、恢复时间、等待状态持久化及 GTK 重试保护 |
 | `tests/test_build_config.py` | 更新仓库构建配置、配置异常、下载来源限制及隔离 deb 打包验证 |
 | `tests/test_software_releases.py` | 任意软件 Release 目标配置、多架构附件、初始化、预检查、续传、整版替换、中断恢复及 GTK 发布窗口 |
 | `tests/test_version_remarks.py` | 独立版本备注、编辑快照、定向同步、分支隔离、删除恢复及 GTK 备注入口 |
@@ -261,7 +262,8 @@
 - 更新源取自项目根目录 `build_config.json` 的 `update_repository`，默认 `lqxmb/code-version-manager`，使用该公开 GitHub 仓库的最新正式 Release。标签为 `v<Debian软件版本>`，附件为 `code-version-manager_<版本>_all.deb` 和同名 `.sha256`。软件发行号仅从应用 VERSION 读取，不能复用工作空间版本标签解析或 Git origin。
 - `build_deb.sh` 使用 Python 标准库校验配置为 JSON 对象且仓库为有效 `owner/repo`，缺失或无效时在打包前终止；每次以 `0644` 权限安装配置到 `/usr/lib/code-version-manager/build_config.json`。`application_build_config_path()` 按源码 `src/` 目录或安装程序目录定位唯一文件，不依赖当前工作目录，也不在安装文件缺失时寻找其他配置。应用启动时集中读取配置；API、发行页、附件及重定向校验共用该仓库值，Python 中不得保留备用默认仓库。读取失败保存配置错误，仅更新检查报错，沿用自动静默、手动提示的机制；本地功能保持可用。
 - 更新逻辑保留在现有单文件，独立于 GitRepository。使用标准库 HTTPS、证书校验和严格的 GitHub 资产重定向校验；下载流式写入用户缓存中的私有临时目录，校验大小、SHA-256、deb 包名、版本及架构后才提供安装。缓存和安装日志不进入工作树或 Git 元数据。
-- 用户 settings.ini 的 `[updates]` 保存 `auto_check` 与 `last_success`，默认启用；显示主窗口 5 秒后检查，成功间隔至少 24 小时。手动检查绕过间隔，自动失败静默；只有成功联网取得有效检查结果才更新检查时间。无 Release 不是“已是最新”。
+- 用户 settings.ini 的 `[updates]` 保存 `auto_check`、`last_success` 和限流截止时间 `retry_until`，默认启用；显示主窗口 5 秒后检查，成功间隔至少 24 小时。手动检查绕过成功间隔，但不绕过已知限流等待；自动失败静默，只有成功联网取得有效检查结果才更新检查时间并清除等待状态。无 Release 不是“已是最新”。
+- 更新检查的 HTTP 403/429 仅在 `X-RateLimit-Remaining: 0` 时使用 `X-RateLimit-Reset`，另支持 `Retry-After` 秒数或 HTTP 日期，取有效未来时间中的较晚者。缺失、非法或过期时间不推测；普通权限拒绝不建立等待状态。专用异常携带截止时间，由检查操作作为结构化结果交回主线程，配置写入与 GTK 更新均在主线程执行。等待期间不联网，手动展示本地时区、预计恢复时间及剩余分钟，重开对话框或重启仍可见；保存失败仍保留本次会话的截止时间，手动附保存警告。到期恢复原有检查触发规则，不新增轮询定时器。
 - 标题栏只保留“帮助”菜单，依次提供“使用帮助”“检查更新”和“关于”；F1 绑定使用帮助。“关于”窗口提供帮助及手动检查更新快捷按钮。帮助在 GTK 可滚动文本窗口中打开，读取系统文档路径并回退源码 HELP.md，不调用系统 URI 阅读器；新版入口显示在主窗口底部，不另占标题栏。
 - 更新检查、下载与安装均在后台，GTK 和配置保存回主线程；销毁时取消下载、移除定时器并丢弃回调。工作空间切换不重新检查。检查和下载不占用仓库 busy 状态，安装使用 busy 保护并阻止关闭窗口；后台任务或手动合并未完成时拒绝安装。
 - 仅安装版允许调用参数列表形式的 pkexec/apt-get，系统负责管理员授权，不记录密码。执行前重新校验包，安装后核对 dpkg-query 状态和版本，成功才提示重启；失败保留日志和包，不声称回滚系统安装。重启必须先退出旧 Gtk.Application 实例再启动安装入口。
